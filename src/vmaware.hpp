@@ -629,8 +629,16 @@
                 0x49, 0x89, 0x00,                           /* mov [r8], rax */
                 0xC3                                        /* ret */
             };
-            static const unsigned char dbvm_icebp_stub[] VMAWARE_SECTION = {
+            static const unsigned char icebp_stub[] VMAWARE_SECTION = {
+                            0xF1,                                           /* icebp */
+                            0xC3                                            /* ret */
+            };
+            static const unsigned char icebp_tf_stub[] VMAWARE_SECTION = {
+                0x9C,                                           /* pushfq */
+                0x48, 0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, /* or qword ptr [rsp], 0x100 (sets TF) */
+                0x9D,                                           /* popfq */
                 0xF1,                                           /* icebp */
+                0x90,                                           /* nop */
                 0xC3                                            /* ret */
             };
         #elif (VMAWARE_X86_32)
@@ -738,6 +746,7 @@ public:
         TPM, 
         VCPU_SCHEDULING,
         EMULATION,
+        ICEBP,
 
         /* Linux and Windows */
         SYSTEM_REGISTERS,
@@ -11263,129 +11272,8 @@ public:
             return (((vmcall_result >> 24) & 0xFF) == 0xCE);
         };
 
-        /*
-         * Verifies if the hypervisor correctly increments guest RIP when emulating ICEBP (0xF1)
-         */
-        auto try_icebp = [&]() noexcept -> bool {
-            alignas(16) CONTEXT ctx = {};
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
-
-            if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
-                return false;
-            }
-
-            if ((ctx.EFlags & 0x100U) != 0) {
-                return false;
-            }
-
-            /* Save old debug register configuration */
-            const auto old_dr0 = ctx.Dr0;
-            const auto old_dr1 = ctx.Dr1;
-            const auto old_dr2 = ctx.Dr2;
-            const auto old_dr3 = ctx.Dr3;
-            const auto old_dr6 = ctx.Dr6;
-            const auto old_dr7 = ctx.Dr7;
-
-            /* Clean all debug registers to ensure pure trap-class behavior */
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            ctx.Dr0 = 0;
-            ctx.Dr1 = 0;
-            ctx.Dr2 = 0;
-            ctx.Dr3 = 0;
-            ctx.Dr6 = 0;
-            ctx.Dr7 = 0;
-
-            if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
-                return false;
-            }
-
-            bool rip_failed = false;
-            bool step_triggered = false;
-            bool invalid_fault = false;
-            const uintptr_t stub_base = reinterpret_cast<uintptr_t>(dbvm_icebp_stub);
-
-            struct exception_handler {
-                static VMAWARE_NOINLINE LONG execute(
-                    const EXCEPTION_POINTERS* ep,
-                    DWORD exception_code,
-                    bool* rip_failed_out,
-                    bool* step_triggered_out,
-                    bool* invalid_fault_out,
-                    uintptr_t stub_base_addr
-                ) noexcept {
-                    if (exception_code == EXCEPTION_SINGLE_STEP) {
-                        if (ep && ep->ContextRecord) {
-                            *step_triggered_out = true;
-                            const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
-
-                            if (exception_rip != (stub_base_addr + 1)) {
-                                *rip_failed_out = true;
-                            }
-                        }
-
-                        return EXCEPTION_EXECUTE_HANDLER;
-                    }
-
-                    if (exception_code == EXCEPTION_ILLEGAL_INSTRUCTION || exception_code == EXCEPTION_PRIV_INSTRUCTION) {
-                        if (ep && ep->ContextRecord) {
-                            const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
-
-                            if (exception_rip == stub_base_addr) {
-                                *invalid_fault_out = true;
-                                return EXCEPTION_EXECUTE_HANDLER;
-                            }
-                        }
-                    }
-
-                    return EXCEPTION_CONTINUE_SEARCH;
-                }
-            };
-
-            __try {
-                memory::execute(dbvm_icebp_stub);
-            }
-            __except (exception_handler::execute(
-                GetExceptionInformation(),
-                GetExceptionCode(),
-                &rip_failed,
-                &step_triggered,
-                &invalid_fault,
-                stub_base
-            )) { /* Execution resumes here upon single-step trap */ }
-
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            ctx.Dr0 = old_dr0;
-            ctx.Dr1 = old_dr1;
-            ctx.Dr2 = old_dr2;
-            ctx.Dr3 = old_dr3;
-            ctx.Dr6 = old_dr6;
-            ctx.Dr7 = old_dr7;
-            nt_set_context_thread(current_thread, &ctx);
-
-            if (invalid_fault) {
-                vma_debug("DBVM: ICEBP raised #UD/#GP instead of #DB");
-                return true;
-            }
-
-            if (!step_triggered) {
-                vma_debug("DBVM: ICEBP exception didn't trigger #DB");
-                return true; /* Hypervisor swallowed the trap entirely */
-            }
-
-            if (rip_failed) {
-                vma_debug("DBVM: ICEBP failed to advance guest RIP");
-                return true;
-            }
-
-            return false;
-        };
-
         if (try_keys()) {
             return core::add(brand_enum::DBVM);
-        }
-
-        if (try_icebp()) {
-            return true;
         }
 
         return false;
@@ -14367,7 +14255,7 @@ public:
      * @category Windows, Linux, Apple
      * @implements VM::EMULATION
      */
-    VMAWARE_TECHNIQUE emulation() noexcept {
+    VMAWARE_TECHNIQUE emulation() {
     #if (VMAWARE_X86)
         if (util::is_x86_process_on_arm()) {
             return false;
@@ -14699,6 +14587,7 @@ public:
             return true;
         }
 
+        /* 8. Checks if default system clock time advances at 64Hz */
         auto is_kuser_time_static = []() noexcept -> bool {
             constexpr std::uintptr_t interrupt_time_addr = 0x7FFE0008u; /* KUSER_SHARED_DATA.InterruptTime */
             constexpr int max_retries = 1024;
@@ -14738,6 +14627,272 @@ public:
         }
 
     #endif
+        return false;
+    }
+
+
+    /**
+     * @brief Check whether the ICEBP instruction is correctly handled
+     * @category Windows 
+     * @implements VM::ICEBP
+     */
+    VMAWARE_TECHNIQUE icebp() {
+        if (util::is_x86_process_on_arm()) {
+            return false;
+        }
+
+    #if (VMAWARE_X86_64)
+        const HMODULE ntdll = memory::get_module(true);
+        if (!ntdll) {
+            return false;
+        }
+
+        constexpr const char* function_names[] = {
+            "NtGetContextThread",
+            "NtSetContextThread"
+        };
+        void* functions[ARRAYSIZE(function_names)] = {};
+        memory::get_function(ntdll, function_names, functions, ARRAYSIZE(function_names));
+
+        using nt_get_context_thread_fn = NTSTATUS(__stdcall*)(HANDLE, PCONTEXT);
+        using nt_set_context_thread_fn = NTSTATUS(__stdcall*)(HANDLE, PCONTEXT);
+
+        nt_get_context_thread_fn nt_get_context_thread = reinterpret_cast<nt_get_context_thread_fn>(functions[0]);
+        nt_set_context_thread_fn nt_set_context_thread = reinterpret_cast<nt_set_context_thread_fn>(functions[1]);
+
+        if (!nt_get_context_thread || !nt_set_context_thread) {
+            return false;
+        }
+
+        const HANDLE current_thread = reinterpret_cast<HANDLE>(-2LL);
+
+        /* Probes proper fault/trap delivery and RIP advancement */
+        auto try_icebp = [&]() noexcept -> bool {
+            alignas(16) CONTEXT ctx = {};
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
+
+            if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
+                return false;
+            }
+
+            if ((ctx.EFlags & 0x100U) != 0) {
+                return false;
+            }
+
+            /* Save old debug register stuff */
+            const auto old_dr0 = ctx.Dr0;
+            const auto old_dr1 = ctx.Dr1;
+            const auto old_dr2 = ctx.Dr2;
+            const auto old_dr3 = ctx.Dr3;
+            const auto old_dr6 = ctx.Dr6;
+            const auto old_dr7 = ctx.Dr7;
+
+            /* Clean all debug registers to ensure pure trap-class behavior */
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx.Dr0 = 0;
+            ctx.Dr1 = 0;
+            ctx.Dr2 = 0;
+            ctx.Dr3 = 0;
+            ctx.Dr6 = 0;
+            ctx.Dr7 = 0;
+
+            if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
+                return false;
+            }
+
+            bool rip_failed = false;
+            bool step_triggered = false;
+            bool invalid_fault = false;
+            const uintptr_t stub_base = reinterpret_cast<uintptr_t>(icebp_stub);
+
+            struct exception_handler {
+                static VMAWARE_NOINLINE LONG execute(
+                    const EXCEPTION_POINTERS* ep,
+                    DWORD exception_code,
+                    bool* rip_failed_out,
+                    bool* step_triggered_out,
+                    bool* invalid_fault_out,
+                    uintptr_t stub_base_addr
+                ) noexcept {
+                    if (exception_code == EXCEPTION_SINGLE_STEP) {
+                        if (ep && ep->ContextRecord) {
+                            *step_triggered_out = true;
+                            const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+
+                            if (exception_rip != (stub_base_addr + 1)) {
+                                *rip_failed_out = true;
+                            }
+                        }
+
+                        return EXCEPTION_EXECUTE_HANDLER;
+                    }
+
+                    if (exception_code == EXCEPTION_ILLEGAL_INSTRUCTION || exception_code == EXCEPTION_PRIV_INSTRUCTION) {
+                        if (ep && ep->ContextRecord) {
+                            const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+
+                            if (exception_rip == stub_base_addr) {
+                                *invalid_fault_out = true;
+                                return EXCEPTION_EXECUTE_HANDLER;
+                            }
+                        }
+                    }
+
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+            };
+
+            __try {
+                memory::execute(icebp_stub);
+            }
+            __except (exception_handler::execute(
+                GetExceptionInformation(),
+                GetExceptionCode(),
+                &rip_failed,
+                &step_triggered,
+                &invalid_fault,
+                stub_base
+            )) { /* Execution resumes here upon single-step trap */ }
+
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx.Dr0 = old_dr0;
+            ctx.Dr1 = old_dr1;
+            ctx.Dr2 = old_dr2;
+            ctx.Dr3 = old_dr3;
+            ctx.Dr6 = old_dr6;
+            ctx.Dr7 = old_dr7;
+            nt_set_context_thread(current_thread, &ctx);
+
+            if (invalid_fault) {
+                vma_debug("ICEBP: raised #UD/#GP instead of #DB");
+                return true;
+            }
+
+            if (!step_triggered) {
+                vma_debug("ICEBP: exception didn't trigger #DB");
+                return true; /* Hypervisor swallowed the trap entirely */
+            }
+
+            if (rip_failed) {
+                vma_debug("ICEBP: failed to advance guest RIP");
+                return true;
+            }
+
+            return false;
+        };
+
+        /*
+         * - Under bare-metal silicon (and genuine Hyper-V hvax64), ICEBP natively suppresses/discards
+         *   the pending single-step trap. DR6.BS is guaranteed to be 0
+         * - Under AMD SVM, ICEBP is controlled by a dedicated intercept exit 0x88 which KVM enables.
+         *   When #DB interception (bit 1) is stripped in KVM, exit 0x88 still fires per the AMD APM
+         *   KVM's instruction emulator skips ICEBP, inspects RFLAGS.TF, and
+         *   synthesizes a single-step exception, erroneously setting DR6.BS (bit 14)
+         */
+        auto try_icebp_tf = [&]() noexcept -> bool {
+            alignas(16) CONTEXT ctx = {};
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
+
+            if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
+                return false;
+            }
+
+            if ((ctx.EFlags & 0x100U) != 0) {
+                return false;
+            }
+
+            /* Save old debug register configuration */
+            const auto old_dr0 = ctx.Dr0;
+            const auto old_dr1 = ctx.Dr1;
+            const auto old_dr2 = ctx.Dr2;
+            const auto old_dr3 = ctx.Dr3;
+            const auto old_dr6 = ctx.Dr6;
+            const auto old_dr7 = ctx.Dr7;
+
+            /* Clean all debug registers to ensure pure trap behavior */
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx.Dr0 = 0;
+            ctx.Dr1 = 0;
+            ctx.Dr2 = 0;
+            ctx.Dr3 = 0;
+            ctx.Dr6 = 0;
+            ctx.Dr7 = 0;
+
+            if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
+                return false;
+            }
+
+            bool bs_flagged = false;
+            bool step_triggered = false;
+
+            struct exception_handler_tf {
+                static VMAWARE_NOINLINE LONG execute(
+                    const EXCEPTION_POINTERS* ep,
+                    const DWORD exception_code,
+                    bool* bs_flagged_out,
+                    bool* step_triggered_out
+                ) noexcept {
+                    if (exception_code == EXCEPTION_SINGLE_STEP) {
+                        if (ep && ep->ContextRecord) {
+                            *step_triggered_out = true;
+
+                            /* DR6.BS is bit 14 (so 0x4000) */
+                            constexpr auto dr6_bs_mask = 0x4000ULL;
+                            if ((ep->ContextRecord->Dr6 & dr6_bs_mask) != 0) {
+                                *bs_flagged_out = true;
+                            }
+                        }
+
+                        return EXCEPTION_EXECUTE_HANDLER;
+                    }
+
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+            };
+
+            __try {
+                memory::execute(icebp_tf_stub);
+            }
+            __except (exception_handler_tf::execute(
+                GetExceptionInformation(),
+                GetExceptionCode(),
+                &bs_flagged,
+                &step_triggered
+            )) { /* Execution resumes here upon single-step trap */
+            }
+
+            /* Restore original debug register state */
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx.Dr0 = old_dr0;
+            ctx.Dr1 = old_dr1;
+            ctx.Dr2 = old_dr2;
+            ctx.Dr3 = old_dr3;
+            ctx.Dr6 = old_dr6;
+            ctx.Dr7 = old_dr7;
+            nt_set_context_thread(current_thread, &ctx);
+
+            if (!step_triggered) {
+                vma_debug("ICEBP: TF exception didn't trigger #DB");
+                return true; /* Hypervisor swallowed the trap entirely */
+            }
+
+            if (bs_flagged) {
+                vma_debug("ICEBP: single-step trap flag collision detected (DR6.BS set)");
+                return true;
+            }
+
+            return false;
+        };
+
+        if (try_icebp()) {
+            return true;
+        }
+
+        if (try_icebp_tf()) {
+            return true;
+        }
+    #endif
+
         return false;
     }
     /*
@@ -15244,6 +15399,7 @@ public:
             case TPM:                 return "TPM";
             case VCPU_SCHEDULING:     return "VCPU_SCHEDULING";
             case EMULATION:           return "EMULATION";
+            case ICEBP:               return "ICEBP";
 
             /* Linux and Windows */
             case SYSTEM_REGISTERS:    return "SYSTEM_REGISTERS";
@@ -15573,100 +15729,101 @@ inline const std::array<VM::core::technique, VM::enum_size + 1>& VM::core::get_t
         std::array<technique, enum_size + 1> tbl{};
         const technique_entry entries[] = {
         #if (VMAWARE_WINDOWS)
-            { VM::TRAP,{ 150, VM::trap } },
-            { VM::KVM_INTERCEPTION,{ 150, VM::kvm_interception } },
-            { VM::SVM_EXCEPTIONS,{ 95, VM::svm_exceptions } },
-            { VM::MEASURED_BOOT,{ 150, VM::measured_boot } },
-            { VM::INTERRUPT_SHADOW,{ 150, VM::interrupt_shadow } },
-            { VM::EIP_OVERFLOW,{ 150, VM::eip_overflow } },
-            { VM::SINGLE_STEP,{ 100, VM::single_step } },
-            { VM::TPM,{ 45, VM::tpm } },
-            { VM::VCPU_SCHEDULING,{ 100, VM::vcpu_scheduling } },
-            { VM::NVRAM,{ 100, VM::nvram } },
-            { VM::CPU_HEURISTIC,{ 90, VM::cpu_heuristic } },
-            { VM::ACPI_SIGNATURE,{ 100, VM::acpi_signature } },
-            { VM::POWER_CAPABILITIES,{ 25, VM::power_capabilities } },
-            { VM::GPU_CAPABILITIES,{ 20, VM::gpu_capabilities } },
-            { VM::MSR,{ 100, VM::msr } },
-            { VM::VIRTUAL_PROCESSORS,{ 100, VM::virtual_processors } },
-            { VM::WINE,{ 150, VM::wine } },
-            { VM::DBVM,{ 150, VM::dbvm } },
-            { VM::UD,{ 100, VM::ud } },
-            { VM::DRIVERS,{ 50, VM::drivers } },
-            { VM::HANDLES,{ 100, VM::device_handles } },
-            { VM::KERNEL_OBJECTS,{ 100, VM::kernel_objects } },
-            { VM::EMULATION,{ 100, VM::emulation } },
-            { VM::DLL,{ 50, VM::dll } },
-            { VM::DISPLAY,{ 25, VM::display } },
-            { VM::VIRTUAL_REGISTRY,{ 100, VM::virtual_registry } },
-            { VM::MUTEX,{ 100, VM::mutex } },
-            { VM::VPC_INVALID,{ 75, VM::vpc_invalid } },
-            { VM::VMWARE_STR,{ 35, VM::vmware_str } },
-            { VM::GAMARUE,{ 30, VM::gamarue } },
-            { VM::CUCKOO,{ 30, VM::cuckoo } },
+            { VM::TRAP, { 150, VM::trap } },
+            { VM::KVM_INTERCEPTION, { 150, VM::kvm_interception } },
+            { VM::SVM_EXCEPTIONS, { 95, VM::svm_exceptions } },
+            { VM::MEASURED_BOOT, { 150, VM::measured_boot } },
+            { VM::INTERRUPT_SHADOW, { 150, VM::interrupt_shadow } },
+            { VM::ICEBP, { 100, VM::icebp } },
+            { VM::EIP_OVERFLOW, { 150, VM::eip_overflow } },
+            { VM::SINGLE_STEP, { 100, VM::single_step } },
+            { VM::TPM, { 45, VM::tpm } },
+            { VM::VCPU_SCHEDULING, { 100, VM::vcpu_scheduling } },
+            { VM::NVRAM, { 100, VM::nvram } },
+            { VM::CPU_HEURISTIC, { 90, VM::cpu_heuristic } },
+            { VM::ACPI_SIGNATURE, { 100, VM::acpi_signature } },
+            { VM::POWER_CAPABILITIES, { 25, VM::power_capabilities } },
+            { VM::GPU_CAPABILITIES, { 20, VM::gpu_capabilities } },
+            { VM::MSR, { 100, VM::msr } },
+            { VM::VIRTUAL_PROCESSORS, { 100, VM::virtual_processors } },
+            { VM::WINE, { 150, VM::wine } },
+            { VM::DBVM, { 150, VM::dbvm } },
+            { VM::UD, { 100, VM::ud } },
+            { VM::DRIVERS, { 50, VM::drivers } },
+            { VM::HANDLES, { 100, VM::device_handles } },
+            { VM::KERNEL_OBJECTS, { 100, VM::kernel_objects } },
+            { VM::EMULATION, { 100, VM::emulation } },
+            { VM::DLL, { 50, VM::dll } },
+            { VM::DISPLAY, { 25, VM::display } },
+            { VM::VIRTUAL_REGISTRY, { 100, VM::virtual_registry } },
+            { VM::MUTEX, { 100, VM::mutex } },
+            { VM::VPC_INVALID, { 75, VM::vpc_invalid } },
+            { VM::VMWARE_STR, { 35, VM::vmware_str } },
+            { VM::GAMARUE, { 30, VM::gamarue } },
+            { VM::CUCKOO, { 30, VM::cuckoo } },
         #endif
 
         #if (VMAWARE_LINUX || VMAWARE_WINDOWS)
-            { VM::FIRMWARE,{ 100, VM::firmware } },
-            { VM::DISK,{ 150, VM::disk } },
-            { VM::DEVICES,{ 95, VM::devices } },
-            { VM::SYSTEM_REGISTERS,{ 50, VM::system_registers } },
-            { VM::BOOT_LOGO,{ 90, VM::boot_logo } },
-            { VM::AZURE,{ 30, VM::azure } },
+            { VM::FIRMWARE, { 100, VM::firmware } },
+            { VM::DISK, { 150, VM::disk } },
+            { VM::DEVICES, { 95, VM::devices } },
+            { VM::SYSTEM_REGISTERS, { 50, VM::system_registers } },
+            { VM::BOOT_LOGO, { 90, VM::boot_logo } },
+            { VM::AZURE, { 30, VM::azure } },
         #endif
 
         #if (VMAWARE_LINUX)
-            { VM::SMBIOS_VM_BIT,{ 50, VM::smbios_vm_bit } },
-            { VM::KMSG,{ 5, VM::kmsg } },
-            { VM::CVENDOR,{ 65, VM::chassis_vendor } },
-            { VM::QEMU_FW_CFG,{ 70, VM::qemu_fw_cfg } },
-            { VM::SYSTEMD,{ 35, VM::systemd_virt } },
-            { VM::CTYPE,{ 20, VM::chassis_type } },
-            { VM::DOCKERENV,{ 100, VM::dockerenv } },
-            { VM::DMIDECODE,{ 55, VM::dmidecode } },
-            { VM::DMESG,{ 55, VM::dmesg } },
-            { VM::HWMON,{ 35, VM::hwmon } },
-            { VM::LINUX_USER_HOST,{ 10, VM::linux_user_host } },
-            { VM::QEMU_VIRTUAL_DMI,{ 40, VM::qemu_virtual_dmi } },
-            { VM::QEMU_USB,{ 20, VM::qemu_usb } },
-            { VM::HYPERVISOR_DIR,{ 20, VM::hypervisor_dir } },
-            { VM::UML_CPU,{ 80, VM::uml_cpu } },
-            { VM::VBOX_MODULE,{ 15, VM::vbox_module } },
-            { VM::SYSINFO_PROC,{ 15, VM::sysinfo_proc } },
-            { VM::DMI_SCAN,{ 50, VM::dmi_scan } },
-            { VM::PODMAN_FILE,{ 5, VM::podman_file } },
-            { VM::WSL_PROC,{ 30, VM::wsl_proc_subdir } },
-            { VM::MAC,{ 20, VM::mac_address_check } },
-            { VM::CONTAINER_PID,{ 75, VM::container_proc_id } },
-            { VM::BLUESTACKS_FOLDERS,{ 5, VM::bluestacks } },
-            { VM::AMD_SEV_MSR,{ 50, VM::amd_sev_msr } },
-            { VM::TEMPERATURE,{ 20, VM::temperature } },
-            { VM::CGROUP,{ 70, VM::cgroup } },
-            { VM::PROCESSES,{ 40, VM::processes } },
-            { VM::MMIO,{ 150, VM::mmio } },
+            { VM::SMBIOS_VM_BIT, { 50, VM::smbios_vm_bit } },
+            { VM::KMSG, { 5, VM::kmsg } },
+            { VM::CVENDOR, { 65, VM::chassis_vendor } },
+            { VM::QEMU_FW_CFG, { 70, VM::qemu_fw_cfg } },
+            { VM::SYSTEMD, { 35, VM::systemd_virt } },
+            { VM::CTYPE, { 20, VM::chassis_type } },
+            { VM::DOCKERENV, { 100, VM::dockerenv } },
+            { VM::DMIDECODE, { 55, VM::dmidecode } },
+            { VM::DMESG, { 55, VM::dmesg } },
+            { VM::HWMON, { 35, VM::hwmon } },
+            { VM::LINUX_USER_HOST, { 10, VM::linux_user_host } },
+            { VM::QEMU_VIRTUAL_DMI, { 40, VM::qemu_virtual_dmi } },
+            { VM::QEMU_USB, { 20, VM::qemu_usb } },
+            { VM::HYPERVISOR_DIR, { 20, VM::hypervisor_dir } },
+            { VM::UML_CPU, { 80, VM::uml_cpu } },
+            { VM::VBOX_MODULE, { 15, VM::vbox_module } },
+            { VM::SYSINFO_PROC, { 15, VM::sysinfo_proc } },
+            { VM::DMI_SCAN, { 50, VM::dmi_scan } },
+            { VM::PODMAN_FILE, { 5, VM::podman_file } },
+            { VM::WSL_PROC, { 30, VM::wsl_proc_subdir } },
+            { VM::MAC, { 20, VM::mac_address_check } },
+            { VM::CONTAINER_PID, { 75, VM::container_proc_id } },
+            { VM::BLUESTACKS_FOLDERS, { 5, VM::bluestacks } },
+            { VM::AMD_SEV_MSR, { 50, VM::amd_sev_msr } },
+            { VM::TEMPERATURE, { 20, VM::temperature } },
+            { VM::CGROUP, { 70, VM::cgroup } },
+            { VM::PROCESSES, { 40, VM::processes } },
+            { VM::MMIO, { 150, VM::mmio } },
         #endif    
 
         #if (VMAWARE_LINUX || VMAWARE_APPLE)
-            { VM::THREAD_COUNT,{ 35, VM::thread_count } },
+            { VM::THREAD_COUNT, { 35, VM::thread_count } },
         #endif
 
         #if (VMAWARE_APPLE)
-            { VM::MAC_MEMSIZE,{ 15, VM::hw_memsize } },
-            { VM::MAC_IOKIT,{ 100, VM::io_kit } },
-            { VM::MAC_SIP,{ 100, VM::mac_sip } },
-            { VM::IOREG_GREP,{ 100, VM::ioreg_grep } },
-            { VM::HWMODEL,{ 100, VM::hwmodel } },
-            { VM::MAC_SYS,{ 100, VM::mac_sys } },
+            { VM::MAC_MEMSIZE, { 15, VM::hw_memsize } },
+            { VM::MAC_IOKIT, { 100, VM::io_kit } },
+            { VM::MAC_SIP, { 100, VM::mac_sip } },
+            { VM::IOREG_GREP, { 100, VM::ioreg_grep } },
+            { VM::HWMODEL, { 100, VM::hwmodel } },
+            { VM::MAC_SYS, { 100, VM::mac_sys } },
         #endif
 
-            { VM::TIMER,{ 45, VM::timer } },
-            { VM::VMID,{ 100, VM::vmid } },
-            { VM::CPU_BRAND,{ 95, VM::cpu_brand } },
-            { VM::CPUID_SIGNATURE,{ 95, VM::cpuid_signature } },
-            { VM::HYPERVISOR_STR,{ 150, VM::hypervisor_str } },
-            { VM::HYPERVISOR_BIT,{ 150, VM::hypervisor_bit } },
-            { VM::BOCHS_CPU,{ 100, VM::bochs_cpu } },
-            { VM::KGT_SIGNATURE,{ 80, VM::intel_kgt_signature } }
+            { VM::TIMER, { 45, VM::timer } },
+            { VM::VMID, { 100, VM::vmid } },
+            { VM::CPU_BRAND, { 95, VM::cpu_brand } },
+            { VM::CPUID_SIGNATURE, { 95, VM::cpuid_signature } },
+            { VM::HYPERVISOR_STR, { 150, VM::hypervisor_str } },
+            { VM::HYPERVISOR_BIT, { 150, VM::hypervisor_bit } },
+            { VM::BOCHS_CPU, { 100, VM::bochs_cpu } },
+            { VM::KGT_SIGNATURE, { 80, VM::intel_kgt_signature } }
         };
 
         for (const auto& entry : entries) {
