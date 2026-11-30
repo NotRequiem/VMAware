@@ -5485,6 +5485,10 @@ public:
                     vma_debug("TIMER: Detected #DB interception latency OR L0 hypervisor disabling #DB while running Hyper-V");
                     hypervisor_detected = true;
                 }
+                else if (best_db_l >= 100000 || best_api_l >= 100000) { /* If latency is abnormally high, it means a hypervisor was actively intercepting */
+                    vma_debug("TIMER: Detected high hypervisor contention when measuring exception latency");
+                    hypervisor_detected = true;
+                }
             }
 
             if (hypervisor_detected) {
