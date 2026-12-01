@@ -11231,8 +11231,6 @@ public:
         };
 
         const bool is_amd = cpu::is_amd();
-        const HANDLE current_thread = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(-2));
-
         const HMODULE ntdll = memory::get_module(true);
         if (!ntdll) {
             return false;
@@ -11918,78 +11916,33 @@ public:
             is_spoofed = true;
         }
 
-        /* Detect spoofed AVX state */
+        /* Detect spoofed / masked AVX2 state */
         constexpr u32 CPUID1_OSXSAVE = 1u << 27;
         constexpr u32 CPUID1_AVX = 1u << 28;
-
         constexpr u32 CPUID7_AVX2 = 1u << 5;
-        constexpr u32 CPUID7_AVX512F = 1u << 16;
-
-        constexpr u64 XCR0_AVX_MASK = 0x6u;   /* XMM + YMM */
-        constexpr u64 XCR0_AVX512_MASK = 0xE6u;  /* XMM + YMM + Opmask + ZMM_Hi256 + Hi16_ZMM */
+        constexpr u64 XCR0_AVX_MASK = 0x6u; /* XMM (bit 1) + YMM (bit 2) */
 
         const bool avx_adv = (c & CPUID1_AVX) != 0;
         const bool osxsave_adv = (c & CPUID1_OSXSAVE) != 0;
 
-        /*
-         * Due to this, it only triggers if a hypervisor has misconfigured its CPUID emulation
-         * (e.g., leaving AVX enabled in CPUID but disabling XSAVE or failing to emulate _xgetbv correctly)
-         */
         u32 a7 = 0, b7 = 0, c7 = 0, d7 = 0;
         if (max_leaf >= 7u) {
             cpu::cpuid(a7, b7, c7, d7, cpu::leaf::ext_features, 0u);
         }
 
         const bool avx2_adv = (b7 & CPUID7_AVX2) != 0;
-        const bool avx512_adv = (b7 & CPUID7_AVX512F) != 0;
 
-        /* Probe AVX */
-        struct avx_executor {
-        #if (VMAWARE_CLANG || VMAWARE_GCC)
-            __attribute__((__target__("avx")))
-        #endif
-            static bool check() {
-                __try {
-                    /* Since CPUID reports OSXSAVE as active, xgetbv is guaranteed to work */
-                    const u64 xcr0 = static_cast<u64>(_xgetbv(0));
-                    /*
-                     * If the OS has not enabled AVX state tracking in XCR0, AVX cannot execute
-                     * If a hypervisor misconfigures this, the xgetbv instruction itself will #UD here
-                     */
-                    if ((xcr0 & XCR0_AVX_MASK) != XCR0_AVX_MASK) {
-                        return false;
-                    }
-
-                    alignas(32) static constexpr std::array<float, 8> in0 = { { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f } };
-                    alignas(32) static constexpr std::array<float, 8> in1 = { { 16.0f, 15.0f, 14.0f, 13.0f, 12.0f, 11.0f, 10.0f, 9.0f } };
-                    alignas(32) float out[8] = {};
-
-                    const __m256 va = _mm256_loadu_ps(in0.data());
-                    const __m256 vb = _mm256_loadu_ps(in1.data());
-                    const __m256 vc = _mm256_add_ps(va, vb);
-                    _mm256_storeu_ps(out, vc);
-                    return out[0] != 17.0f;
-                }
-                __except (GetExceptionCode() == EXCEPTION_ILLEGAL_INSTRUCTION
-                    ? EXCEPTION_EXECUTE_HANDLER
-                    : EXCEPTION_CONTINUE_SEARCH)
-                {
-                    /*
-                     * CPUID says AVX is supported, OSXSAVE is enabled, and XCR0 has the AVX state bit
-                     * An illegal instruction exception here is architecturally impossible
-                     */
-                    vma_debug("CPU_HEURISTIC: Hypervisor detected hiding AVX capabilities");
-                    return true;
-                }
-            }
-        };
-
-        /* Probe AVX2 */
+        /*
+         * AVX2 shares the exact same XCR0 state as AVX1 (XMM + YMM = 0x6)
+         * If AVX1 is advertised, Windows enables XCR0 bits 1 and 2
+         * CPU then executes AVX2 instructions without consulting CPUID
+         * Therefore, if a hypervisor hides AVX2, AVX2 instructions still execute
+         */
         struct avx2_executor {
             #if (VMAWARE_CLANG || VMAWARE_GCC)
                 __attribute__((__target__("avx2")))
             #endif
-            static bool check() {
+                static bool check_integrity(const bool advertised) {
                 __try {
                     const u64 xcr0 = static_cast<u64>(_xgetbv(0));
                     if ((xcr0 & XCR0_AVX_MASK) != XCR0_AVX_MASK) {
@@ -11998,74 +11951,38 @@ public:
 
                     alignas(32) static constexpr std::array<u32, 8> in0 = { { 1, 2, 3, 4, 5, 6, 7, 8 } };
                     alignas(32) static constexpr std::array<u32, 8> in1 = { { 16, 15, 14, 13, 12, 11, 10, 9 } };
-                    alignas(32) std::array<u32, 8> out = {};
+                    alignas(32) std::array<u32, 8> avx2_out = {};
 
                     const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in0.data()));
                     const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in1.data()));
                     const __m256i vc = _mm256_add_epi32(va, vb);
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.data()), vc);
-                    return out[0] != 17u;
-                }
-                __except (GetExceptionCode() == EXCEPTION_ILLEGAL_INSTRUCTION
-                    ? EXCEPTION_EXECUTE_HANDLER
-                    : EXCEPTION_CONTINUE_SEARCH)
-                {
-                    vma_debug("CPU_HEURISTIC: Hypervisor detected hiding AVX2 capabilities");
-                    return true;
-                }
-            }
-        };
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(avx2_out.data()), vc);
 
-        /* Probe AVX512 */
-        struct avx512_executor {
-            #if (VMAWARE_CLANG || VMAWARE_GCC)
-                __attribute__((__target__("avx512f")))
-            #endif
-            static bool check() {
-                __try {
-                    const u64 xcr0 = static_cast<u64>(_xgetbv(0));
-
-                    /*
-                     * If the OS disabled AVX-512 state tracking (e.g. kernel flags or hybrid cores)
-                     * we return false. Running AVX-512 would legitimately #UD here
-                     */
-                    if ((xcr0 & XCR0_AVX512_MASK) != XCR0_AVX512_MASK) {
-                        return false;
+                    if (avx2_out[0] != 17u) {
+                        vma_debug("CPU_HEURISTIC: AVX2 arithmetic execution failed");
+                        return true;
                     }
 
-                    alignas(64) static constexpr std::array<u32, 16> in0 = { {
-                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-                    } };
-                    alignas(64) static constexpr std::array<u32, 16> in1 = { {
-                        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
-                    } };
-                    alignas(64) std::array<u32, 16> out = {};
-
-                    const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(in0.data()));
-                    const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(in1.data()));
-                    const __m512i vc = _mm512_add_epi32(va, vb);
-                    _mm512_storeu_si512(reinterpret_cast<void*>(out.data()), vc);
-                    return out[0] != 17u;
+                    if (!advertised) {
+                        vma_debug("CPU_HEURISTIC: Hypervisor detected hiding AVX2 capabilities");
+                        return true;
+                    }
                 }
                 __except (GetExceptionCode() == EXCEPTION_ILLEGAL_INSTRUCTION
                     ? EXCEPTION_EXECUTE_HANDLER
                     : EXCEPTION_CONTINUE_SEARCH)
                 {
-                    vma_debug("CPU_HEURISTIC: Hypervisor detected hiding AVX512 capabilities");
-                    return true;
+                    if (advertised) {
+                        vma_debug("CPU_HEURISTIC: Hypervisor reports AVX2, but it is not supported by host hardware");
+                        return true;
+                    }
                 }
+                return false;
             }
         };
 
-        if (!is_spoofed) {
-            /* If hardware doesn't advertise AVX or XSAVE is disabled by OS, we cannot test in user-mode */
-            if (avx_adv && osxsave_adv && avx_executor::check()) {
-                is_spoofed = true;
-            }
-            else if (avx2_adv && avx_adv && osxsave_adv && avx2_executor::check()) {
-                is_spoofed = true;
-            }
-            else if (avx512_adv && avx_adv && osxsave_adv && avx512_executor::check()) {
+        if (!is_spoofed && avx_adv && osxsave_adv) {
+            if (avx2_executor::check_integrity(avx2_adv)) {
                 is_spoofed = true;
             }
         }
@@ -12078,26 +11995,9 @@ public:
             return true;
         }
 
-        /* 2. Test if the CPU vendor is spoofed (for example, a CPU reports being AMD in CPUID, but it is Intel) */
-        /*
-            For this task, we want a instruction that:
-            1. It is vendor-only, meaning that other CPU vendors never implemented the same instruction on their microcode
-                -> Note: Even if an instruction is vendor-only, it may be treated as a NOP by other CPU vendors, we don't want this
-            2. Is compatible enough, meaning both old and new CPUs of this vendor have it
-            3. Is enabled by default, without needing BIOS/OS changes
-            4. Never switches to kernel-mode, so that is harder to intercept
-            5. Is not deprecated today
-            6. Its side-effects can be measured from CPL3 (user-mode)
-
-            On Intel, most options are unreliable:
-            SGX are deprecated and disabled by default, MPX is deprecated and treated as NOP even in AMD CPUs, AVX-512 is not found in all processors (and AMD integrated part of this set), etc
-            On AMD, 3dNow! could be an option, but since its being deprecated, CLZERO fits this criteria better
-
-            So for example, if the CPU reports being Intel, and succesfully runs CLZERO without a NOP, then it's not an Intel CPU.
-        */
-
+        /* 2. Test if the CPU vendor is spoofed (e.g., CPU reports AMD in CPUID, but host is Intel) */
     #if (VMAWARE_X86_64)
-        /* Mov rax, imm64 (10 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
+    /* Mov rax, imm64 (10 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
         u8 amd_bytes[] = {
             0x48, 0xB8,                 /* mov rax, imm64 */
             0x00, 0x00, 0x00, 0x00,     /* imm64 low bytes (placeholder) */
@@ -12107,7 +12007,7 @@ public:
             0xC3                        /* ret */
         };
     #else
-        /* Mov eax, imm32 (5 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
+    /* Mov eax, imm32 (5 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
         u8 amd_bytes[] = {
             0xB8,                       /* mov eax, imm32 */
             0x00, 0x00, 0x00, 0x00,     /* imm32 (placeholder) */
@@ -12131,17 +12031,13 @@ public:
 
         if (!claimed_amd && !claimed_intel) {
             vma_debug("CPU_HEURISTIC: x86 CPU vendor was not recognized as either Intel or AMD");
-            return false; /* Zhaoxin? VIA/Centaur? */
+            return false;
         }
 
         bool proceed = true;
-        bool exception = false;
+        bool expected_exception = false;
+        bool clzero_cpuid_advertised = false;
 
-        /*
-         * A case where this check could false flag is when analyzing the AMD PRO A8-9600B CPU
-         * is based on the "Bristol Ridge" platform, which uses the Excavator microarchitecture (the 4th and final generation of the Bulldozer family)
-         * Excavator CPUs do not possess the CLZERO instruction
-         */
         if (claimed_amd) {
             const cpu::model_struct model = cpu::get_model();
             if (!model.is_ryzen) {
@@ -12149,35 +12045,37 @@ public:
                 proceed = false;
             }
 
-            /* Check CPUID Fn8000_0008 EBX[0] for architectural CLZERO feature advertisement */
+            /*
+             * The idea is to query  leaf Fn8000_0008 EBX[0] solely for capability masking verification
+             * We do NOT skip the test if bit 0 is cleared, because an Intel host
+             * spoofing Ryzen will naturally clear this bit
+             */
             u32 max_ext_leaf = 0, ext_b = 0, ext_c = 0, ext_d = 0;
             cpu::cpuid(max_ext_leaf, ext_b, ext_c, ext_d, 0x80000000u);
             if (max_ext_leaf >= 0x80000008u) {
                 u32 a8 = 0, b8 = 0, c8 = 0, d8 = 0;
                 cpu::cpuid(a8, b8, c8, d8, 0x80000008u);
-                if ((b8 & 1u) == 0) {
-                    vma_debug("CPU_HEURISTIC: Claimed AMD CPU does not report CLZERO support in CPUID");
-                    proceed = false;
-                }
-            }
-            else {
-                proceed = false;
+                clzero_cpuid_advertised = (b8 & 1u) != 0;
             }
         }
 
         if (claimed_intel || !claimed_amd) {
-            exception = true; /* Should generate an exception rather than be treated as a NOP, but we will check its side effects anyways */
+            expected_exception = true;
         }
 
         if (proceed) {
-            /* One cache line = 64 bytes */
             constexpr SIZE_T target_size = 64;
             const HMODULE ntdll = memory::get_module(true);
             if (!ntdll) {
                 return false;
             }
 
-            constexpr const char* function_names[] = { "NtAllocateVirtualMemory", "NtProtectVirtualMemory", "NtFlushInstructionCache", "NtFreeVirtualMemory" };
+            constexpr const char* function_names[] = {
+                "NtAllocateVirtualMemory",
+                "NtProtectVirtualMemory",
+                "NtFlushInstructionCache",
+                "NtFreeVirtualMemory"
+            };
             void* functions[ARRAYSIZE(function_names)] = {};
             memory::get_function(ntdll, function_names, functions, ARRAYSIZE(function_names));
 
@@ -12200,10 +12098,7 @@ public:
             PVOID base = nullptr;
             SIZE_T sz = target_size;
             NTSTATUS st2 = nt_allocate_virtual_memory(current_process, &base, 0, &sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (!NT_SUCCESS(st2) || base == nullptr) {
-                proceed = false;
-            }
-            else {
+            if (NT_SUCCESS(st2) || base != nullptr) {
                 amd_target_mem = base;
                 std::memset(amd_target_mem, 0xA5, target_size);
 
@@ -12229,7 +12124,6 @@ public:
                     exec_mem = exec_base;
                     std::memcpy(exec_mem, bytes, code_size);
 
-                    /* Change to RX */
                     ULONG old_protection = 0;
                     PVOID tmp_base = exec_mem;
                     SIZE_T tmp_sz = code_size;
@@ -12251,7 +12145,7 @@ public:
 
                         const u8 runner_rc = runner(reinterpret_cast<code_func>(exec_mem));
 
-                        /* Per the AMD APM, we need to order loads following CLZERO */
+                        /* Order loads following CLZERO */
                         _mm_mfence();
 
                         /* Check if the target buffer was written to zero by CLZERO */
@@ -12267,23 +12161,27 @@ public:
                             }
                         }
 
-                        if (runner_rc == 0 && exception) {
-                            /* Only treat as spoofed if the CLZERO execution actually zeroed the target memory */
+                        if (runner_rc == 0 && expected_exception) {
+                            /* Only treat as spoofed if CLZERO actually zeroed the target buffer */
                             if (memory_all_zero) {
-                                vma_debug("CPU_HEURISTIC: CPU reports being Intel, but VMAware detected a hypervisor running an AMD CPU in the host"); /* or another CPU vendor */
+                                vma_debug("CPU_HEURISTIC: CPU reports being Intel, but VMAware detected a hypervisor running an AMD CPU in the host");
                                 spoofed = true;
                             }
                             else {
                                 vma_debug("CPU_HEURISTIC: CLZERO returned without exception but target memory was NOT zeroed (NOP/emulated)");
                             }
                         }
-                        else if (runner_rc == 1 && !exception) {
-                            vma_debug("CPU_HEURISTIC: CPU reports being AMD, but VMAware detected a hypervisor running an Intel CPU in the host"); /* or another CPU vendor */
+                        else if (runner_rc == 1 && !expected_exception) {
+                            vma_debug("CPU_HEURISTIC: CPU reports being AMD Ryzen, but VMAware detected a hypervisor running an Intel CPU in the host");
                             spoofed = true;
                         }
-                        else if (runner_rc == 0 && !exception) {
+                        else if (runner_rc == 0 && !expected_exception) {
                             if (!memory_all_zero) {
                                 vma_debug("CPU_HEURISTIC: CPU reports being AMD, CLZERO executed but did NOT zero the target memory");
+                                spoofed = true;
+                            }
+                            else if (!clzero_cpuid_advertised) {
+                                vma_debug("CPU_HEURISTIC: Hypervisor detected hiding CLZERO capabilities on AMD host");
                                 spoofed = true;
                             }
                         }
@@ -12307,10 +12205,10 @@ public:
             return spoofed;
         }
 
-        /* So if the CPU is Intel, the motherboard should be Intel aswell (and same with AMD) */
+        /* 3. Check motherboard vendor vs CPU vendor */
         static constexpr u32 VID_INTEL = 0x8086;
-        static constexpr u32 VID_AMD_MICRO = 0x1022; /* AMD Core Motherboard / Chipset / Root Complex / PSP */
-        static constexpr u32 VID_AMD_ATI = 0x1002; /* AMD / ATI Graphics & legacy display controllers */
+        static constexpr u32 VID_AMD_MICRO = 0x1022;
+        static constexpr u32 VID_AMD_ATI = 0x1002;
 
         enum class motherboard_vendor { Unknown = 0, Intel = 1, AMD = 2 };
 
@@ -12384,8 +12282,6 @@ public:
 
             SetupDiDestroyDeviceInfoList(handle_dev_info);
 
-            /* Motherboard chipsets provide 10-40+ integrated PCI devices */
-            /* Add-in cards (like Intel Wi-Fi on AMD board, or AMD GPU on Intel board) should only provide like 1-3 devices */
             if (intel_hits >= 3 && intel_hits > amd_hits * 2) {
                 return motherboard_vendor::Intel;
             }
