@@ -8219,7 +8219,7 @@ public:
 
             /* USB: VID_ and then PID_ */
             const wchar_t* p = text;
-            while ((p = wcsstr(p, L"VID_"))) {
+            while ((p = wcsstr(p, L"VID_")) != nullptr) {
                 const wchar_t* v = p;
                 p += 4;
                 const wchar_t* d = wcsstr(v + 4, L"PID_");
@@ -8235,7 +8235,7 @@ public:
 
             /* PCI or HDAUDIO = VEN_ and then DEV_ after it */
             p = text;
-            while ((p = wcsstr(p, L"VEN_"))) {
+            while ((p = wcsstr(p, L"VEN_")) != nullptr) {
                 const wchar_t* v = p;
                 p += 4;
                 const wchar_t* d = wcsstr(v + 4, L"DEV_");
@@ -8269,7 +8269,7 @@ public:
 
             /* PCI Subsystem: SUBSYS_ (8 hex digits: SSSSVVVV) */
             p = text;
-            while ((p = wcsstr(p, L"SUBSYS_"))) {
+            while ((p = wcsstr(p, L"SUBSYS_")) != nullptr) {
                 const wchar_t* s = p;
                 p += 7;
 
