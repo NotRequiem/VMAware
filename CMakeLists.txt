@@ -28,8 +28,11 @@ if(MSVC)
         /wd4668  # undefined macro replaced with '0'
         /wd4820  # padding added after data member
         /wd5045  # Spectre mitigation notice
-        /Zc:enumTypes  # use enum underlying type canonicalization
     )
+
+    if(MSVC_VERSION GREATER_EQUAL 1934 AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+        add_compile_options(/Zc:enumTypes)  # use enum underlying type canonicalization (VS 2022 17.4+)
+    endif()
 endif()
 
 # compiler flags

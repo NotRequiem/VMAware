@@ -105,7 +105,7 @@ sudo make install
 
 ### FOR WINDOWS:
 ```bash
-cmake -S . -B build/ -G "Visual Studio 16 2019"
+cmake -S . -B build/
 ```
 
 Optionally, you can create a debug build by appending `-DCMAKE_BUILD_TYPE=Debug` to the cmake arguments.

@@ -8716,25 +8716,41 @@ public:
         const HANDLE current_process = reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-1));
 
         /* NVMe heuristic checks */
-        auto check_nvme_heuristics = [&](const HANDLE dev) -> bool {
-            struct protocol_descriptor {
-                DWORD Version;
-                DWORD Size;
-                struct {
-                    DWORD ProtocolType;
-                    DWORD DataType;
-                    DWORD ProtocolDataRequestValue;
-                    DWORD ProtocolDataRequestSubValue;
-                    DWORD ProtocolDataOffset;
-                    DWORD ProtocolDataLength;
-                    DWORD FixedProtocolReturnData;
-                    DWORD Reserved[3];
-                } protocol_data;
-            };
+        struct nvme_protocol_client {
+            HANDLE current_process;
+            size_t max_descriptor_size;
+            nt_device_io_control_file_fn nt_device_io_control_file;
+            nt_allocate_virtual_memory_fn nt_allocate_virtual_memory;
+            nt_free_virtual_memory_fn nt_free_virtual_memory;
+            nt_wait_for_single_object_fn nt_wait_for_single_object;
+            nt_cancel_io_file_ex_fn nt_cancel_io_file_ex;
 
-            auto query_protocol = [&](const STORAGE_PROPERTY_ID prop_id, const DWORD data_type, const DWORD req_val, const DWORD req_sub_val, void* out_buf, const DWORD out_size) -> bool {
+            bool query_protocol(
+                const HANDLE dev,
+                const STORAGE_PROPERTY_ID prop_id,
+                const DWORD data_type,
+                const DWORD req_val,
+                const DWORD req_sub_val,
+                void* out_buf,
+                const DWORD out_size
+            ) const {
+                struct protocol_descriptor {
+                    DWORD Version;
+                    DWORD Size;
+                    struct {
+                        DWORD ProtocolType;
+                        DWORD DataType;
+                        DWORD ProtocolDataRequestValue;
+                        DWORD ProtocolDataRequestSubValue;
+                        DWORD ProtocolDataOffset;
+                        DWORD ProtocolDataLength;
+                        DWORD FixedProtocolReturnData;
+                        DWORD Reserved[3];
+                    } protocol_data;
+                };
+
                 constexpr size_t header_size = sizeof(protocol_descriptor);
-                if (!out_buf || out_size == 0 || out_size > (MAX_DESCRIPTOR_SIZE - header_size)) {
+                if (!out_buf || out_size == 0 || out_size > (max_descriptor_size - header_size)) {
                     return false;
                 }
 
@@ -8846,12 +8862,25 @@ public:
                     nt_free_virtual_memory(current_process, &allocation_base, &free_size, MEM_RELEASE);
                 }
                 return success;
-            };
+            }
+        };
 
+        const nvme_protocol_client nvme_client{
+            current_process,
+            MAX_DESCRIPTOR_SIZE,
+            nt_device_io_control_file,
+            nt_allocate_virtual_memory,
+            nt_free_virtual_memory,
+            nt_wait_for_single_object,
+            nt_cancel_io_file_ex
+        };
+
+        /* NVMe heuristic checks */
+        auto check_nvme_heuristics = [&](const HANDLE dev) -> bool {
             /* Verify dynamic virtualization & namespace support without device self-test support */
             BYTE identify_ctrl[4096];
             RtlZeroMemory(identify_ctrl, sizeof(identify_ctrl));
-            if (query_protocol(StorageAdapterProtocolSpecificProperty, 1, 0x01, 0, identify_ctrl, sizeof(identify_ctrl))) {
+            if (nvme_client.query_protocol(dev, StorageAdapterProtocolSpecificProperty, 1, 0x01, 0, identify_ctrl, sizeof(identify_ctrl))) {
                 u16 oacs = 0;
                 std::memcpy(&oacs, &identify_ctrl[256], sizeof(oacs));
                 const bool supports_virtualization_mgmt = (oacs & (1 << 8)) != 0;
@@ -8884,7 +8913,7 @@ public:
 
                 /* Firmware-slot log frs1 = "1.0", contradicting Identify fr */
                 BYTE fw_log[512]{};
-                if (query_protocol(StorageAdapterProtocolSpecificProperty, 2 /* NVMeDataTypeLogPage */, 0x03 /* LID 03h: Firmware Slot Info */, 0, fw_log, sizeof(fw_log))) {
+                if (nvme_client.query_protocol(dev, StorageAdapterProtocolSpecificProperty, 2 /* NVMeDataTypeLogPage */, 0x03 /* LID 03h: Firmware Slot Info */, 0, fw_log, sizeof(fw_log))) {
                     const bool frs1_is_default = (fw_log[8] == '1' && fw_log[9] == '.' && fw_log[10] == '0');
                     const bool fr_mismatch = (std::memcmp(&fw_log[8], &identify_ctrl[64], 8) != 0);
                     if (frs1_is_default && fr_mismatch) {
@@ -8897,7 +8926,7 @@ public:
             /* Verify if the drive supports exactly 8 formats containing metadata, enabled logical sectors */
             BYTE identify_ns[4096];
             RtlZeroMemory(identify_ns, sizeof(identify_ns));
-            if (query_protocol(StorageAdapterProtocolSpecificProperty, 1, 0x00, 1, identify_ns, sizeof(identify_ns))) {
+            if (nvme_client.query_protocol(dev, StorageAdapterProtocolSpecificProperty, 1, 0x00, 1, identify_ns, sizeof(identify_ns))) {
                 /* EUI64 auto-generated from NVME_EUI64_DEFAULT (0x5254000000000000) */
                 const u8 eui0 = identify_ns[120];
                 const u8 eui1 = identify_ns[121];
@@ -11996,8 +12025,24 @@ public:
         }
 
         /* 2. Test if the CPU vendor is spoofed (e.g., CPU reports AMD in CPUID, but host is Intel) */
+        /*
+            For this task, we want a instruction that:
+            1. It is vendor-only, meaning that other CPU vendors never implemented the same instruction on their microcode
+                -> Note: Even if an instruction is vendor-only, it may be treated as a NOP by other CPU vendors, we don't want this
+            2. Is compatible enough, meaning both old and new CPUs of this vendor have it
+            3. Is enabled by default, without needing BIOS/OS changes
+            4. Never switches to kernel-mode, so that is harder to intercept
+            5. Is not deprecated today
+            6. Its side-effects can be measured from CPL3 (user-mode)
+
+            On Intel, most options are unreliable:
+            SGX are deprecated and disabled by default, MPX is deprecated and treated as NOP even in AMD CPUs, AVX-512 is not found in all processors (and AMD integrated part of this set), etc
+            On AMD, 3dNow! could be an option, but since its being deprecated, CLZERO fits this criteria better
+
+            So for example, if the CPU reports being Intel, and succesfully runs CLZERO without a NOP, then it's not an Intel CPU.
+        */
     #if (VMAWARE_X86_64)
-    /* Mov rax, imm64 (10 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
+        /* Mov rax, imm64 (10 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
         u8 amd_bytes[] = {
             0x48, 0xB8,                 /* mov rax, imm64 */
             0x00, 0x00, 0x00, 0x00,     /* imm64 low bytes (placeholder) */
@@ -12007,7 +12052,7 @@ public:
             0xC3                        /* ret */
         };
     #else
-    /* Mov eax, imm32 (5 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
+        /* Mov eax, imm32 (5 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
         u8 amd_bytes[] = {
             0xB8,                       /* mov eax, imm32 */
             0x00, 0x00, 0x00, 0x00,     /* imm32 (placeholder) */
@@ -12031,13 +12076,18 @@ public:
 
         if (!claimed_amd && !claimed_intel) {
             vma_debug("CPU_HEURISTIC: x86 CPU vendor was not recognized as either Intel or AMD");
-            return false;
+            return false; /* Zhaoxin? VIA/Centaur? */
         }
 
         bool proceed = true;
         bool expected_exception = false;
         bool clzero_cpuid_advertised = false;
 
+        /*
+          * A case where this check could false flag is when analyzing the AMD PRO A8-9600B CPU
+          * is based on the "Bristol Ridge" platform, which uses the Excavator microarchitecture (the 4th and final generation of the Bulldozer family)
+          * Excavator CPUs do not possess the CLZERO instruction
+          */
         if (claimed_amd) {
             const cpu::model_struct model = cpu::get_model();
             if (!model.is_ryzen) {
