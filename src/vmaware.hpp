@@ -610,24 +610,22 @@
                 0x48, 0xCF                                                              /* iretq */
             };
             static const unsigned char dbvm_intel_stub[] VMAWARE_SECTION = {
-                0x52,                                       /* push rdx */
-                0x48, 0x89, 0xC8,                           /* mov rax, rcx */
+                0x49, 0x89, 0xD2,                                           /* mov r10, rdx */
+                0x48, 0x89, 0xC8,                                           /* mov rax, rcx */
                 0x48, 0xBA, 0x10, 0x32, 0x54, 0x76, 0x00, 0x00, 0x00, 0x00, /* mov rdx, 0x76543210 */
                 0x48, 0xB9, 0x90, 0x90, 0x90, 0x90, 0x00, 0x00, 0x00, 0x00, /* mov rcx, 0x90909090 */
-                0x0F, 0x01, 0xC1,                           /* vmcall */
-                0x41, 0x5A,                                 /* pop r8 */
-                0x49, 0x89, 0x00,                           /* mov [r8], rax */
-                0xC3                                        /* ret */
+                0x0F, 0x01, 0xC1,                                           /* vmcall */
+                0x49, 0x89, 0x02,                                           /* mov [r10], rax */
+                0xC3                                                        /* ret */
             };
             static const unsigned char dbvm_amd_stub[] VMAWARE_SECTION = {
-                0x52,                                       /* push rdx */
-                0x48, 0x89, 0xC8,                           /* mov rax, rcx */
+                0x49, 0x89, 0xD2,                                           /* mov r10, rdx */
+                0x48, 0x89, 0xC8,                                           /* mov rax, rcx */
                 0x48, 0xBA, 0x10, 0x32, 0x54, 0x76, 0x00, 0x00, 0x00, 0x00, /* mov rdx, 0x76543210 */
                 0x48, 0xB9, 0x90, 0x90, 0x90, 0x90, 0x00, 0x00, 0x00, 0x00, /* mov rcx, 0x90909090 */
-                0x0F, 0x01, 0xD9,                           /* vmmcall */
-                0x41, 0x5A,                                 /* pop r8 */
-                0x49, 0x89, 0x00,                           /* mov [r8], rax */
-                0xC3                                        /* ret */
+                0x0F, 0x01, 0xD9,                                           /* vmmcall */
+                0x49, 0x89, 0x02,                                           /* mov [r10], rax */
+                0xC3                                                        /* ret */
             };
             static const unsigned char icebp_stub[] VMAWARE_SECTION = {
                             0xF1,                                           /* icebp */
