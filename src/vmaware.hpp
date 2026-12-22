@@ -4032,6 +4032,24 @@ public:
             }
             return got_any;
         }
+
+        /* Added Windows 10 20H1, functions depending on this running on older SDKs are intentionally running anyways */
+        [[nodiscard]] static bool is_user_shadow_stack_enabled() noexcept {
+        #if defined(ProcessUserShadowStackPolicy)
+            PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY policy{};
+            if (GetProcessMitigationPolicy(
+                GetCurrentProcess(),
+                ProcessUserShadowStackPolicy,
+                &policy,
+                sizeof(policy))) {
+                /* Compatibility mode is still fatal for /CETCOMPAT host modules,
+                   so do not filter on EnableUserShadowStackStrictMode */
+                return policy.EnableUserShadowStack != 0 &&
+                    policy.AuditUserShadowStack == 0;
+            }
+        #endif
+            return false;
+        }
     #endif
 
         struct hash {
@@ -12743,19 +12761,22 @@ public:
          */
         return false;
     #else   
-        #pragma pack(push, 1)
-            struct iretq_frame {
-                u64 ip;
-                u64 cs;
-            };
-        #pragma pack(pop)
-
         if (util::is_x86_process_on_arm()) {
             return false;
         }
         if (util::is_32bit_execution_disabled()) { /* People may uninstall the WOW64 subsystem */
             return false;
         }
+        if (util::is_user_shadow_stack_enabled()) {
+            return false;
+        }
+
+    #pragma pack(push, 1)
+        struct iretq_frame {
+            u64 ip;
+            u64 cs;
+        };
+    #pragma pack(pop)
 
         static_assert(sizeof(iretq_frame) == 16, "VMAware: iretq_frame size must be exactly 16 bytes for proper hardware exception processing.");
         static_assert(std::is_standard_layout<iretq_frame>::value, "VMAware: iretq_frame must follow standard layout rules.");
