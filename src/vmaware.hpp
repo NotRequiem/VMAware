@@ -2945,34 +2945,28 @@ public:
             return string::contains(base_str, keyword);
         };
 
+        /* Not with hardware intrinsics on purpose, to support CPUs like Intel Core 2 Duo T6400 without a complex cpuid-then-popc matrix */
         [[nodiscard]] static i32 popcount(u64 v) noexcept {
-        #if (VMAWARE_GCC) || (VMAWARE_CLANG)
-            return __builtin_popcountll(v);
-        #elif (VMAWARE_MSVC)
-            #if (VMAWARE_X86_32)
-                return static_cast<int>(
-                    __popcnt(static_cast<unsigned int>(v)) +
-                    __popcnt(static_cast<unsigned int>(v >> 32))
-                );
-            #elif (VMAWARE_X86_64)
-                return static_cast<int>(__popcnt64(static_cast<unsigned long long>(v)));
-            #else
-                i32 c = 0;
-                while (v) {
-                    v &= v - 1;
-                    ++c;
-                }
-                return c;
-            #endif
+        #if (VMAWARE_X86_32)
+            u32 lo = static_cast<u32>(v);
+            u32 hi = static_cast<u32>(v >> 32);
+
+            lo -= (lo >> 1) & 0x55555555U;
+            lo = (lo & 0x33333333U) + ((lo >> 2) & 0x33333333U);
+            lo = (lo + (lo >> 4)) & 0x0F0F0F0FU;
+
+            hi -= (hi >> 1) & 0x55555555U;
+            hi = (hi & 0x33333333U) + ((hi >> 2) & 0x33333333U);
+            hi = (hi + (hi >> 4)) & 0x0F0F0F0FU;
+
+            return static_cast<i32>(((lo * 0x01010101U) >> 24) + ((hi * 0x01010101U) >> 24));
         #else
-            i32 c = 0;
-            while (v) {
-                v &= v - 1;
-                ++c;
-            }
-            return c;
+            v -= (v >> 1) & 0x5555555555555555ULL;
+            v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
+            v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+            return static_cast<i32>((v * 0x0101010101010101ULL) >> 56);
         #endif
-        };
+        }
 
         static std::string narrow_wide(const wchar_t* wstr) {
             if (VMAWARE_UNLIKELY(!wstr)) {
