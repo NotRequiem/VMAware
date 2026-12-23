@@ -5223,40 +5223,62 @@ public:
 
             /* To isolate the SEH frame from C++ unwinding scopes */
             struct exception_handler {
+                /* Fix buggy drivers leaving BTF = 1; https://github.com/huanyuejue/OpenSteamTool/issues/17 */
+                static VMAWARE_NOINLINE void db_branch_sink(volatile u8* guard) noexcept {
+                    *guard = 1;
+                }
+
                 static VMAWARE_NOINLINE void execute_db() noexcept {
+                    volatile u8 trap_guard = 0;
+
                     __try {
                     #if (VMAWARE_MSVC)
-                        const auto eflags = __readeflags();
-                        __writeeflags(eflags | 0x100);
+                        const auto orig_eflags = __readeflags();
+                        __writeeflags(orig_eflags | 0x100U);
                         __nop();
+                        db_branch_sink(&trap_guard); /* Guaranteed taken branch for IA32_DEBUGCTL.BTF = 1 */
+                        __writeeflags(orig_eflags);   /* Never leak TF = 1 if #DB did not fire */
                     #elif (VMAWARE_X86_64)
                         __asm__ volatile (
+                            "pushfq \n\t"
                             "pushfq \n\t"
                             "orq $0x100, (%%rsp) \n\t"
                             "popfq \n\t"
                             "nop \n\t"
+                            "jmp 1f \n\t"             /* Taken branch inside __try (to handle BTF=1) */
+                            "1: \n\t"
+                            "nop \n\t"
+                            "popfq \n\t"
                             :
                         :
                             : "cc", "memory"
                         );
+                        trap_guard = 1;
                     #else
                         __asm__ volatile (
+                            "pushfl \n\t"
                             "pushfl \n\t"
                             "orl $0x100, (%%esp) \n\t"
                             "popfl \n\t"
                             "nop \n\t"
+                            "jmp 1f \n\t"              /* Taken branch inside __try (to handle BTF=1) */
+                            "1: \n\t"
+                            "nop \n\t"
+                            "popfl \n\t"
                             :
                         :
                             : "cc", "memory"
                         );
+                        trap_guard = 1;
                     #endif
                     }
                     __except (
                         GetExceptionCode() == EXCEPTION_SINGLE_STEP
                         ? (GetExceptionInformation()->ContextRecord->EFlags &= ~0x100U, EXCEPTION_CONTINUE_EXECUTION)
                         : EXCEPTION_CONTINUE_SEARCH
-                        ) {
-                    }
+                    ) {}
+
+                    VMAWARE_UNUSED(trap_guard);
                 }
 
                 /* decltype to resolve the local function pointer type without template keywords */
