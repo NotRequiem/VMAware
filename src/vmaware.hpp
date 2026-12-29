@@ -15776,6 +15776,7 @@ public:
             case VCPU_SCHEDULING:     return "VCPU_SCHEDULING";
             case EMULATION:           return "EMULATION";
             case ICEBP:               return "ICEBP";
+            case SMC:                 return "SMC";
 
             /* Linux and Windows */
             case SYSTEM_REGISTERS:    return "SYSTEM_REGISTERS";
@@ -15813,7 +15814,7 @@ public:
             case TEMPERATURE:         return "TEMPERATURE";
             case CGROUP:              return "CGROUP";
             case PROCESSES:           return "PROCESSES";
-            case MMIO:           return "MMIO";
+            case MMIO:                return "MMIO";
 
             /* Linux and MacOS */
             case THREAD_COUNT:        return "THREAD_COUNT";
