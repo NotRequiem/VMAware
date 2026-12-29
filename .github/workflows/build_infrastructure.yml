@@ -222,73 +222,164 @@ jobs:
       - name: Build (${{ matrix.compiler }})
         run: cmake --build build --config Release
 
-  macos-compilation:
+  macos-arm64:
     runs-on: macos-latest
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: aarch64
-            cmake_arch: arm64
-          - arch: aarch64-debug
-            cmake_arch: arm64
-            build_type: Debug
-            build_config: Debug
-            debug_output: ON
-          - arch: x86_64
-            cmake_arch: x86_64
-          - arch: x86_64-debug
-            cmake_arch: x86_64
-            build_type: Debug
-            build_config: Debug
-            debug_output: ON
-          # macOS Universal fat binary configurations
-          - arch: universal
-            cmake_arch: "arm64;x86_64"
-          - arch: universal-debug
-            cmake_arch: "arm64;x86_64"
-            build_type: Debug
-            build_config: Debug
-            debug_output: ON
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure CMake
+      - name: Build aarch64 & universal (Release + Debug)
         run: |
-          cmake -B build \
-            -DCMAKE_BUILD_TYPE=${{ matrix.build_type || 'Dev_Release' }} \
-            -DDEBUG_OUTPUT=${{ matrix.debug_output || 'OFF' }} \
-            -DCMAKE_OSX_ARCHITECTURES="${{ matrix.cmake_arch }}" \
-            -S ${{ github.workspace }}
+          for cfg in \
+            "aarch64:arm64:Release:OFF" \
+            "aarch64-debug:arm64:Debug:ON" \
+            "universal:arm64;x86_64:Release:OFF" \
+            "universal-debug:arm64;x86_64:Debug:ON"
+          do
+            IFS=":" read -r name arch btype dbg <<< "$cfg"
+            echo "=== Building $name ==="
+            cmake -B "build-$name" \
+              -DCMAKE_BUILD_TYPE="$btype" \
+              -DDEBUG_OUTPUT="$dbg" \
+              -DCMAKE_OSX_ARCHITECTURES="$arch"
+            cmake --build "build-$name" --config "$btype"
+          done
 
-      - name: Build
-        run: cmake --build build --config ${{ matrix.build_config || 'Release' }}
+      - name: Full CLI output (aarch64)
+        run: |
+          chmod +x build-aarch64/vmaware
+          build-aarch64/vmaware || true
 
-      - name: Upload binary artifact
+      - name: Run CLI test suite (aarch64)
+        run: bash auxiliary/test_cli.sh build-aarch64/vmaware
+
+      - name: VM output tests (aarch64 Release & Debug)
+        run: |
+          for dir in build-aarch64 build-aarch64-debug; do
+            chmod +x "$dir/vmaware"
+            det=$("$dir/vmaware" --detect)
+            if [ "$det" != "1" ]; then
+              echo "FAIL ($dir): --detect expected 1, got '$det'"
+              exit 1
+            fi
+            echo "PASS ($dir): --detect = $det"
+
+            pct=$("$dir/vmaware" --percent)
+            if [ "$pct" != "100" ]; then
+              echo "FAIL ($dir): --percent expected 100, got '$pct'"
+              exit 1
+            fi
+            echo "PASS ($dir): --percent = $pct"
+          done
+
+      - name: Upload aarch64 Release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vmaware-macos-${{ matrix.arch }}
-          path: build/vmaware
+          name: vmaware-macos-aarch64
+          path: build-aarch64/vmaware
           if-no-files-found: error
           retention-days: 30
 
-  macos-cpp-standard:
-    runs-on: macos-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: true
-      matrix:
-        std: [26, 23, 20, 17, 14, 11]
+      - name: Upload aarch64 Debug artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmaware-macos-aarch64-debug
+          path: build-aarch64-debug/vmaware
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload universal Release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmaware-macos-universal
+          path: build-universal/vmaware
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload universal Debug artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmaware-macos-universal-debug
+          path: build-universal-debug/vmaware
+          if-no-files-found: error
+          retention-days: 30
+
+  macos-x86_64:
+    runs-on: macos-26-intel
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure (C++${{ matrix.std }})
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=${{ matrix.std }}
+      - name: Build x86_64 (Release + Debug)
+        run: |
+          for cfg in \
+            "x86_64:Release:OFF" \
+            "x86_64-debug:Debug:ON"
+          do
+            IFS=":" read -r name btype dbg <<< "$cfg"
+            echo "=== Building $name ==="
+            cmake -B "build-$name" \
+              -DCMAKE_BUILD_TYPE="$btype" \
+              -DDEBUG_OUTPUT="$dbg" \
+              -DCMAKE_OSX_ARCHITECTURES=x86_64
+            cmake --build "build-$name" --config "$btype"
+          done
 
-      - name: Build (C++${{ matrix.std }})
-        run: cmake --build build --config Release
+      - name: Test C++ standards (C++11..26)
+        run: |
+          for std in 26 23 20 17 14 11; do
+            echo "=== Testing C++$std ==="
+            cmake -B "build-cpp-$std" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_STANDARD="$std"
+            cmake --build "build-cpp-$std" --config Release
+            rm -rf "build-cpp-$std"
+          done
+
+      - name: Full CLI output (x86_64)
+        run: |
+          chmod +x build-x86_64/vmaware
+          build-x86_64/vmaware || true
+
+      - name: Run CLI test suite (x86_64)
+        run: bash auxiliary/test_cli.sh build-x86_64/vmaware
+
+      - name: VM output tests (x86_64 Release & Debug)
+        run: |
+          for dir in build-x86_64 build-x86_64-debug; do
+            chmod +x "$dir/vmaware"
+            det=$("$dir/vmaware" --detect)
+            if [ "$det" != "1" ]; then
+              echo "FAIL ($dir): --detect expected 1, got '$det'"
+              exit 1
+            fi
+            echo "PASS ($dir): --detect = $det"
+
+            pct=$("$dir/vmaware" --percent)
+            if [ "$pct" != "100" ]; then
+              echo "FAIL ($dir): --percent expected 100, got '$pct'"
+              exit 1
+            fi
+            echo "PASS ($dir): --percent = $pct"
+          done
+
+      - name: Upload x86_64 Release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmaware-macos-x86_64
+          path: build-x86_64/vmaware
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload x86_64 Debug artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmaware-macos-x86_64-debug
+          path: build-x86_64-debug/vmaware
+          if-no-files-found: error
+          retention-days: 30
 
   windows-x86-compilation:
     runs-on: windows-2022
@@ -525,12 +616,6 @@ jobs:
     steps:
       - run: echo "Linux builds completed"
 
-  macos:
-    needs: [macos-compilation, macos-cpp-standard]
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "MacOS builds completed"
-
   windows:
     needs: [windows-x86-compilation, windows-arm-compilation, windows-cpp-standard, windows-unicode, windows-asan, windows-crt-leaks]
     runs-on: ubuntu-latest
@@ -559,45 +644,6 @@ jobs:
         run: |
           chmod +x build/vmaware
           bash auxiliary/test_cli.sh build/vmaware
-
-  cli-test-macos:
-    needs: [macos]
-    runs-on: macos-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download macOS aarch64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vmaware-macos-aarch64
-          path: build/aarch64
-
-      - name: Download macOS x86_64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vmaware-macos-x86_64
-          path: build/x86_64
-
-      - name: Full CLI output (aarch64)
-        run: |
-          chmod +x build/aarch64/vmaware
-          build/aarch64/vmaware || true
-
-      - name: Run CLI test suite (aarch64)
-        run: |
-          chmod +x build/aarch64/vmaware
-          bash auxiliary/test_cli.sh build/aarch64/vmaware
-
-      - name: Full CLI output (x86_64)
-        run: |
-          chmod +x build/x86_64/vmaware
-          build/x86_64/vmaware || true
-
-      - name: Run CLI test suite (x86_64)
-        run: |
-          chmod +x build/x86_64/vmaware
-          bash auxiliary/test_cli.sh build/x86_64/vmaware
 
   cli-test-windows:
     needs: [windows]
@@ -758,119 +804,6 @@ jobs:
           fi
           echo "PASS: --percent = $result"
 
-  vm-output-test-macos:
-    needs: [macos]
-    runs-on: macos-latest
-
-    steps:
-      - name: Download macOS aarch64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vmaware-macos-aarch64
-          path: build/aarch64-release
-
-      - name: Download macOS aarch64 debug binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vmaware-macos-aarch64-debug
-          path: build/aarch64-debug
-
-      - name: Download macOS x86_64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vmaware-macos-x86_64
-          path: build/x86_64-release
-
-      - name: Download macOS x86_64 debug binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vmaware-macos-x86_64-debug
-          path: build/x86_64-debug
-
-      - name: Make executable (aarch64 Release)
-        run: chmod +x build/aarch64-release/vmaware
-
-      - name: Check --detect = 1 (aarch64 Release)
-        run: |
-          result=$(build/aarch64-release/vmaware --detect)
-          if [ "$result" != "1" ]; then
-            echo "FAIL: --detect expected 1, got '$result'"
-            exit 1
-          fi
-          echo "PASS: --detect = $result"
-
-      - name: Check --percent = 100 (aarch64 Release)
-        run: |
-          result=$(build/aarch64-release/vmaware --percent)
-          if [ "$result" != "100" ]; then
-            echo "FAIL: --percent expected 100, got '$result'"
-            exit 1
-          fi
-          echo "PASS: --percent = $result"
-
-      - name: Make executable (aarch64 Debug)
-        run: chmod +x build/aarch64-debug/vmaware
-
-      - name: Check --detect = 1 (aarch64 Debug)
-        run: |
-          result=$(build/aarch64-debug/vmaware --detect)
-          if [ "$result" != "1" ]; then
-            echo "FAIL: --detect expected 1, got '$result'"
-            exit 1
-          fi
-          echo "PASS: --detect = $result"
-
-      - name: Check --percent = 100 (aarch64 Debug)
-        run: |
-          result=$(build/aarch64-debug/vmaware --percent)
-          if [ "$result" != "100" ]; then
-            echo "FAIL: --percent expected 100, got '$result'"
-            exit 1
-          fi
-          echo "PASS: --percent = $result"
-
-      - name: Make executable (x86_64 Release)
-        run: chmod +x build/x86_64-release/vmaware
-
-      - name: Check --detect = 1 (x86_64 Release)
-        run: |
-          result=$(build/x86_64-release/vmaware --detect)
-          if [ "$result" != "1" ]; then
-            echo "FAIL: --detect expected 1, got '$result'"
-            exit 1
-          fi
-          echo "PASS: --detect = $result"
-
-      - name: Check --percent = 100 (x86_64 Release)
-        run: |
-          result=$(build/x86_64-release/vmaware --percent)
-          if [ "$result" != "100" ]; then
-            echo "FAIL: --percent expected 100, got '$result'"
-            exit 1
-          fi
-          echo "PASS: --percent = $result"
-
-      - name: Make executable (x86_64 Debug)
-        run: chmod +x build/x86_64-debug/vmaware
-
-      - name: Check --detect = 1 (x86_64 Debug)
-        run: |
-          result=$(build/x86_64-debug/vmaware --detect)
-          if [ "$result" != "1" ]; then
-            echo "FAIL: --detect expected 1, got '$result'"
-            exit 1
-          fi
-          echo "PASS: --detect = $result"
-
-      - name: Check --percent = 100 (x86_64 Debug)
-        run: |
-          result=$(build/x86_64-debug/vmaware --percent)
-          if [ "$result" != "100" ]; then
-            echo "FAIL: --percent expected 100, got '$result'"
-            exit 1
-          fi
-          echo "PASS: --percent = $result"
-
   vm-output-test-windows:
     needs: [windows]
     runs-on: windows-2022
@@ -911,25 +844,25 @@ jobs:
           Write-Host "PASS: --percent = $result"
 
   platform-builds:
-    needs: [linux, macos, windows]
+    needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
-      - run: echo "All platform builds completed"
+      - run: echo "Linux and Windows builds completed"
 
   cli-tests:
-    needs: [cli-test-linux, cli-test-macos, cli-test-windows]
+    needs: [cli-test-linux, cli-test-windows]
     runs-on: ubuntu-latest
     steps:
-      - run: echo "All CLI tests completed"
+      - run: echo "Linux and Windows CLI tests completed"
 
   vm-output-tests:
-    needs: [vm-output-test-linux, vm-output-test-macos, vm-output-test-windows]
+    needs: [vm-output-test-linux, vm-output-test-windows]
     runs-on: ubuntu-latest
     steps:
-      - run: echo "All VM output tests completed"
+      - run: echo "Linux and Windows VM output tests completed"
 
   completed:
     needs: [platform-builds, cli-tests, vm-output-tests]
     runs-on: ubuntu-latest
     steps:
-      - run: echo "All checks passed"
+      - run: echo "All required checks passed"
