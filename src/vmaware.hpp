@@ -745,6 +745,7 @@ public:
         VCPU_SCHEDULING,
         EMULATION,
         ICEBP,
+        SMC,
 
         /* Linux and Windows */
         SYSTEM_REGISTERS,
@@ -14880,6 +14881,396 @@ public:
 
         return false;
     }
+
+
+    /**
+     * @brief Check for hypervisor instruction emulation by abusing race conditions
+     * @category Windows
+     * @implements VM::SMC
+     */
+    VMAWARE_TECHNIQUE smc() {
+    #if (!VMAWARE_X86_64)
+            return false;
+    #else
+        const HMODULE ntdll = memory::get_module(true);
+        if (!ntdll) {
+            return false;
+        }
+
+        constexpr const char* function_names[] = {
+            "NtQuerySystemInformation",
+            "NtAllocateVirtualMemory",
+            "NtFreeVirtualMemory",
+            "NtQueryInformationThread",
+            "NtSetInformationThread",
+            "NtCreateThreadEx",
+            "NtResumeThread",
+            "NtWaitForSingleObject",
+            "NtClose",
+            "RtlAddVectoredExceptionHandler",
+            "RtlRemoveVectoredExceptionHandler"
+        };
+        void* functions[ARRAYSIZE(function_names)] = {};
+        memory::get_function(ntdll, function_names, functions, ARRAYSIZE(function_names));
+
+        using nt_query_system_information_fn = NTSTATUS(__stdcall*)(ULONG, PVOID, ULONG, PULONG);
+        using nt_allocate_virtual_memory_fn = NTSTATUS(__stdcall*)(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+        using nt_free_virtual_memory_fn = NTSTATUS(__stdcall*)(HANDLE, PVOID*, PSIZE_T, ULONG);
+        using nt_query_information_thread_fn = NTSTATUS(__stdcall*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+        using nt_set_information_thread_fn = NTSTATUS(__stdcall*)(HANDLE, ULONG, PVOID, ULONG);
+        using nt_create_thread_ex_fn = NTSTATUS(__stdcall*)(PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID, ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
+        using nt_resume_thread_fn = NTSTATUS(__stdcall*)(HANDLE, PULONG);
+        using nt_wait_for_single_object_fn = NTSTATUS(__stdcall*)(HANDLE, BOOLEAN, PLARGE_INTEGER);
+        using nt_close_fn = NTSTATUS(__stdcall*)(HANDLE);
+        using rtl_add_vectored_exception_handler_fn = PVOID(__stdcall*)(ULONG, PVECTORED_EXCEPTION_HANDLER);
+        using rtl_remove_vectored_exception_handler_fn = ULONG(__stdcall*)(PVOID);
+
+        const auto nt_query_system_information = reinterpret_cast<nt_query_system_information_fn>(functions[0]);
+        const auto nt_allocate_virtual_memory = reinterpret_cast<nt_allocate_virtual_memory_fn>(functions[1]);
+        const auto nt_free_virtual_memory = reinterpret_cast<nt_free_virtual_memory_fn>(functions[2]);
+        const auto nt_query_information_thread = reinterpret_cast<nt_query_information_thread_fn>(functions[3]);
+        const auto nt_set_information_thread = reinterpret_cast<nt_set_information_thread_fn>(functions[4]);
+        const auto nt_create_thread_ex = reinterpret_cast<nt_create_thread_ex_fn>(functions[5]);
+        const auto nt_resume_thread = reinterpret_cast<nt_resume_thread_fn>(functions[6]);
+        const auto nt_wait_for_single_object = reinterpret_cast<nt_wait_for_single_object_fn>(functions[7]);
+        const auto nt_close = reinterpret_cast<nt_close_fn>(functions[8]);
+        const auto rtl_add_vectored_exception_handler = reinterpret_cast<rtl_add_vectored_exception_handler_fn>(functions[9]);
+        const auto rtl_remove_vectored_exception_handler = reinterpret_cast<rtl_remove_vectored_exception_handler_fn>(functions[10]);
+
+        if (!nt_query_system_information || !nt_allocate_virtual_memory || !nt_free_virtual_memory ||
+            !nt_query_information_thread || !nt_set_information_thread || !nt_create_thread_ex ||
+            !nt_resume_thread || !nt_wait_for_single_object || !nt_close ||
+            !rtl_add_vectored_exception_handler || !rtl_remove_vectored_exception_handler) {
+            return false;
+        }
+
+        u32 eax = 0, ebx = 0, ecx = 0, edx = 0;
+        LONG test_patch = 0;
+        bool expected_av = false;
+        if (cpu::is_leaf_supported(cpu::leaf::ext_features)) {
+            cpu::cpuid(eax, ebx, ecx, edx, cpu::leaf::ext_features, 0);
+            if ((ecx >> 22) & 1U) {
+                test_patch = static_cast<LONG>(0xF8C70FF3UL); /* rdpid rax */
+            }
+        }
+        if (!test_patch && cpu::is_leaf_supported(cpu::leaf::features)) {
+            cpu::cpuid(eax, ebx, ecx, edx, cpu::leaf::features, 0);
+            if ((ecx >> 22) & 1U) {
+                test_patch = static_cast<LONG>(0x01F0380FUL); /* movbe eax, [rcx] */
+            }
+        }
+        if (!test_patch) {
+            /* Fallback when both RDPID and MOVBE are masked by a stupid bypasser, em_movbe reads [rax=0] before guest_has_movbe (#PF vs #UD) */
+            test_patch = static_cast<LONG>(0x00F0380FUL); /* movbe eax, [rax] */
+            expected_av = true;
+        }
+
+        const HANDLE current_process = reinterpret_cast<HANDLE>(-1LL);
+        const HANDLE current_thread = reinterpret_cast<HANDLE>(-2LL);
+
+        constexpr ULONG system_logical_processor_info_class = 73;
+        constexpr ULONG thread_basic_info_class = 0;
+        constexpr ULONG thread_affinity_mask_class = 4;
+        constexpr NTSTATUS status_info_length_mismatch = static_cast<NTSTATUS>(0xC0000004L);
+
+        ULONG info_len = 0;
+        NTSTATUS status = nt_query_system_information(system_logical_processor_info_class, nullptr, 0, &info_len);
+        if (status != status_info_length_mismatch || !info_len) {
+            return false;
+        }
+
+        PVOID info_buf = nullptr;
+        SIZE_T free_size = 0;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            SIZE_T info_size = info_len;
+            if (nt_allocate_virtual_memory(current_process, &info_buf, 0, &info_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) < 0 || !info_buf) {
+                return false;
+            }
+            status = nt_query_system_information(system_logical_processor_info_class, info_buf, info_len, &info_len);
+            if (status != status_info_length_mismatch) {
+                break;
+            }
+            free_size = 0;
+            nt_free_virtual_memory(current_process, &info_buf, &free_size, MEM_RELEASE);
+            info_buf = nullptr;
+        }
+
+        DWORD_PTR cpu0 = 0, cpu1 = 0;
+        if (status >= 0 && info_buf) {
+            auto* info = static_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION>(info_buf);
+            DWORD_PTR fallback_mask = 0;
+            for (DWORD i = 0; i < info_len / sizeof(*info) && !cpu1; i++) {
+                if (info[i].Relationship == RelationProcessorCore && info[i].ProcessorMask) {
+                    fallback_mask |= info[i].ProcessorMask;
+                    const DWORD_PTR low = info[i].ProcessorMask & (0ULL - info[i].ProcessorMask);
+                    if (!cpu0) {
+                        cpu0 = low;
+                    }
+                    else {
+                        cpu1 = low;
+                    }
+                }
+            }
+            if (cpu0 && !cpu1) {
+                const DWORD_PTR rest = fallback_mask & ~cpu0;
+                if (rest) {
+                    cpu1 = rest & (0ULL - rest);
+                }
+            }
+        }
+
+        if (info_buf) {
+            free_size = 0;
+            nt_free_virtual_memory(current_process, &info_buf, &free_size, MEM_RELEASE);
+        }
+        if (status < 0 || !cpu0 || !cpu1) {
+            return false;
+        }
+
+        /*
+         *   +0      : 90                  nop
+         *   +1..+5  : 31 C0 90 90 90      xor eax, eax; nop; nop; nop (rax=0 for fallback movbe [rax])
+         *   +6..+11 : C7 01 01 00 00 00   mov dword ptr [rcx], 1
+         *   +12..15 : 0F 0B 90 90         ud2; nop; nop               (or ud1 eax, eax; nop = 0x90C0B90F)
+         *   +16..20 : B8 01 00 00 00      mov eax, 1                  (restore eax=1 after patch executes)
+         *   +21     : C3                  ret
+         */
+        static const uint8_t smc_stub[22] = {
+            0x90,
+            0x31, 0xC0, 0x90, 0x90, 0x90,
+            0xC7, 0x01, 0x01, 0x00, 0x00, 0x00,
+            0x0F, 0x0B, 0x90, 0x90,
+            0xB8, 0x01, 0x00, 0x00, 0x00,
+            0xC3
+        };
+
+        PVOID rwx_base = nullptr;
+        SIZE_T rwx_size = 4096;
+        if (nt_allocate_virtual_memory(current_process, &rwx_base, 0, &rwx_size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) < 0 || !rwx_base) {
+            return false;
+        }
+        auto* rwx_page = static_cast<uint8_t*>(rwx_base);
+        std::memcpy(rwx_page, smc_stub, sizeof(smc_stub));
+
+    #if (VMAWARE_MSVC)
+        #pragma warning(push)
+        #pragma warning(disable: 4324) 
+    #endif
+        struct smc_shared {
+            alignas(64) volatile LONG signal;
+            alignas(64) volatile LONG ack;
+            alignas(64) volatile LONG stop;
+            volatile LONG patch_val;
+            volatile LONG64 delay;
+            volatile LONG* patch_dword;
+        };
+    #if (VMAWARE_MSVC)
+        #pragma warning(pop)
+    #endif
+        smc_shared sh = {};
+        sh.patch_dword = reinterpret_cast<volatile LONG*>(rwx_page + 12);
+
+        struct thread_basic_information {
+            NTSTATUS exit_status;
+            PVOID teb_base_address;
+            struct {
+                HANDLE unique_process;
+                HANDLE unique_thread;
+            } client_id;
+            ULONG_PTR affinity_mask;
+            LONG priority;
+            LONG base_priority;
+        };
+
+        static uintptr_t stub_start = 0, stub_end = 0, stub_ret = 0;
+        static volatile DWORD last_exc = 0;
+
+        struct veh_smc {
+            static VMAWARE_NOINLINE LONG __stdcall handler(PEXCEPTION_POINTERS info) noexcept {
+                if (!info || !info->ExceptionRecord || !info->ContextRecord) {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                const uintptr_t rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+                if (rip >= stub_start && rip < stub_end) {
+                    last_exc = info->ExceptionRecord->ExceptionCode;
+                    info->ContextRecord->Rip = stub_ret;
+                    info->ContextRecord->Rax = 0;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        };
+
+        struct smc_worker {
+            static NTSTATUS __stdcall run(const PVOID p) noexcept {
+                auto* s = static_cast<smc_shared*>(p);
+                while (!s->stop) {
+                    while (!s->signal) {
+                        if (s->stop) {
+                            return 0;
+                        }
+                    }
+                    volatile uint64_t spin = 0;
+                    const uint64_t target = static_cast<uint64_t>(s->delay);
+                    while (spin < target) {
+                        spin = spin + 1;
+                    }
+                    InterlockedExchange(s->patch_dword, s->patch_val);
+                    InterlockedExchange(&s->signal, 0);
+                    InterlockedExchange(&s->ack, 1);
+                }
+                return 0;
+            }
+        };
+
+        stub_start = reinterpret_cast<uintptr_t>(rwx_page);
+        stub_end = stub_start + sizeof(smc_stub);
+        stub_ret = stub_start + 21;
+        const PVOID veh_handle = rtl_add_vectored_exception_handler(1, veh_smc::handler);
+        if (!veh_handle) {
+            stub_start = 0;
+            stub_end = 0;
+            free_size = 0;
+            nt_free_virtual_memory(current_process, &rwx_base, &free_size, MEM_RELEASE);
+            return false;
+        }
+
+        thread_basic_information tbi = {};
+        ULONG_PTR old_aff = 0;
+        if (nt_query_information_thread(current_thread, thread_basic_info_class, &tbi, static_cast<ULONG>(sizeof(tbi)), nullptr) >= 0) {
+            old_aff = tbi.affinity_mask;
+        }
+        const bool pinned_main = nt_set_information_thread(current_thread, thread_affinity_mask_class, &cpu0, static_cast<ULONG>(sizeof(cpu0))) >= 0;
+
+        HANDLE thread_handle = nullptr;
+        if (pinned_main) {
+            nt_create_thread_ex(
+                &thread_handle,
+                THREAD_SET_INFORMATION | THREAD_SUSPEND_RESUME | SYNCHRONIZE,
+                nullptr,
+                current_process,
+                reinterpret_cast<PVOID>(smc_worker::run),
+                &sh,
+                0x1UL, /* THREAD_CREATE_FLAGS_CREATE_SUSPENDED */
+                0,
+                0,
+                0,
+                nullptr
+            );
+        }
+
+        const bool ready = thread_handle && (nt_set_information_thread(thread_handle, thread_affinity_mask_class, &cpu1, static_cast<ULONG>(sizeof(cpu1))) >= 0);
+        const bool resumed = ready && (nt_resume_thread(thread_handle, nullptr) >= 0);
+        bool detected = false;
+
+        if (resumed) {
+            using smc_fn_t = int (*)(volatile LONG*);
+            constexpr int pairs = 128;
+            constexpr LONG ud2_dword = static_cast<LONG>(0x90900B0FUL); /* ud2; nop; nop */
+            constexpr LONG ud1_dword = static_cast<LONG>(0x90C0B90FUL); /* ud1 eax, eax; nop */
+            constexpr LONG nop_dword = static_cast<LONG>(0x90909090UL);
+
+            for (uint64_t delay = 0; delay <= 65536 && !detected; delay = (delay == 0) ? 16 : (delay << 1)) {
+                InterlockedExchange64(&sh.delay, static_cast<LONG64>(delay));
+                for (int pass = 0; pass < 2; pass++) {
+                    int test_hit = 0, ctrl_hit = 0, unexpected_cnt = 0;
+                    const LONG fault_insn = (pass == 0) ? ud2_dword : ud1_dword;
+                    for (int i = 0; i < pairs * 2; i++) {
+                        const bool is_test = ((i ^ (i >> 1)) & 1) == 0;
+                        InterlockedExchange(&sh.patch_val, is_test ? test_patch : nop_dword);
+                        InterlockedExchange(&sh.ack, 0);
+                        InterlockedExchange(sh.patch_dword, fault_insn);
+                        cpu::cpuid(eax, ebx, ecx, edx, cpu::leaf::basic_info, 0);
+                        last_exc = 0;
+                        const int no_fault = reinterpret_cast<smc_fn_t>(rwx_page)(&sh.signal);
+                        while (sh.ack == 0) {}
+                        if (expected_av) {
+                            if (!no_fault && last_exc == EXCEPTION_ACCESS_VIOLATION) {
+                                if (is_test) {
+                                    test_hit++;
+                                }
+                                else {
+                                    ctrl_hit++;
+                                }
+                            }
+                            else if ((!no_fault && last_exc != EXCEPTION_ILLEGAL_INSTRUCTION) || (no_fault && is_test)) {
+                                unexpected_cnt++;
+                            }
+                        }
+                        else {
+                            if (no_fault) {
+                                if (is_test) {
+                                    test_hit++;
+                                }
+                                else {
+                                    ctrl_hit++;
+                                }
+                            }
+                            else if (last_exc != EXCEPTION_ILLEGAL_INSTRUCTION) {
+                                unexpected_cnt++;
+                            }
+                        }
+                    }
+                    if (unexpected_cnt > 4 || test_hit - ctrl_hit < 80) {
+                        break;
+                    }
+                    if (pass == 1) {
+                        detected = true;
+                    }
+                }
+            }
+
+            if (detected && expected_av) {
+                /* Ensure late patch returns #UD rather than hardware MOVBE #PF from a non-KVM CPUID mask */
+                InterlockedExchange64(&sh.delay, 131072);
+                int late_av = 0, late_ud = 0;
+                for (int i = 0; i < pairs; i++) {
+                    InterlockedExchange(&sh.patch_val, test_patch);
+                    InterlockedExchange(&sh.ack, 0);
+                    InterlockedExchange(sh.patch_dword, ud2_dword);
+                    cpu::cpuid(eax, ebx, ecx, edx, cpu::leaf::basic_info, 0);
+                    last_exc = 0;
+                    const int no_fault = reinterpret_cast<smc_fn_t>(rwx_page)(&sh.signal);
+                    while (sh.ack == 0) {}
+                    if (!no_fault && last_exc == EXCEPTION_ACCESS_VIOLATION) {
+                        late_av++;
+                    }
+                    else if (!no_fault && last_exc == EXCEPTION_ILLEGAL_INSTRUCTION) {
+                        late_ud++;
+                    }
+                }
+                if (late_av > 16 || late_ud < pairs - 16) {
+                    detected = false;
+                }
+            }
+        }
+
+        if (thread_handle) {
+            InterlockedExchange(&sh.stop, 1);
+            if (resumed) {
+                nt_wait_for_single_object(thread_handle, FALSE, nullptr);
+            }
+            else if (nt_resume_thread(thread_handle, nullptr) >= 0) {
+                nt_wait_for_single_object(thread_handle, FALSE, nullptr);
+            }
+            nt_close(thread_handle);
+        }
+        if (pinned_main && old_aff) {
+            nt_set_information_thread(current_thread, thread_affinity_mask_class, &old_aff, static_cast<ULONG>(sizeof(old_aff)));
+        }
+        rtl_remove_vectored_exception_handler(veh_handle);
+        stub_start = 0;
+        stub_end = 0;
+        free_size = 0;
+        nt_free_virtual_memory(current_process, &rwx_base, &free_size, MEM_RELEASE);
+        if (detected) {
+            return core::add(brand_enum::KVM);
+        }
+
+        return false;
+    #endif
+    }
+
     /*
      * ADD NEW TECHNIQUE FUNCTION HERE
      */
@@ -15717,6 +16108,7 @@ inline const std::array<VM::core::technique, VM::enum_size + 1>& VM::core::get_t
             { VM::TRAP, { 150, VM::trap } },
             { VM::KVM_INTERCEPTION, { 150, VM::kvm_interception } },
             { VM::SVM_EXCEPTIONS, { 95, VM::svm_exceptions } },
+            { VM::SMC,{ 100, VM::smc } },
             { VM::MEASURED_BOOT, { 150, VM::measured_boot } },
             { VM::INTERRUPT_SHADOW, { 150, VM::interrupt_shadow } },
             { VM::ICEBP, { 100, VM::icebp } },
