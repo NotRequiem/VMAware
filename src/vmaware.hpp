@@ -14619,15 +14619,25 @@ public:
 
     /**
      * @brief Check whether the ICEBP instruction is correctly handled
-     * @category Windows 
+     * @category Windows
      * @implements VM::ICEBP
      */
     VMAWARE_TECHNIQUE icebp() {
+    #if (VMAWARE_X86_64)
         if (util::is_x86_process_on_arm()) {
             return false;
         }
 
-    #if (VMAWARE_X86_64)
+        /*
+         * Additional DR6-based ICEBP checks are intentionally omitted on Windows:
+         *  - DR6.BS (bit 14) with TF=1: Upstream KVM/SVM's icebp_interception() calls
+         *    kvm_queue_exception(vcpu, DB_VECTOR) with has_payload=false, so it does
+         *    not set DR6.BS (and older Intel errata can set DR6.BS on bare metal)
+         *  - While upstream KVM/SVM skips clearing DR_TRAP_BITS, Windows clears DR6 across #DB -> NtContinue -> #DB even
+         *    with the CONTEXT_DEBUG_REGISTERS bit cleared
+         *  - For mov ss, [rax]; icebp, bare-metal AMD and Intel also
+         *    deliver the deferred DR6.B0 bit after ICEBP, which would cause false positives
+         */
         const HMODULE ntdll = memory::get_module(true);
         if (!ntdll) {
             return false;
@@ -14643,8 +14653,8 @@ public:
         using nt_get_context_thread_fn = NTSTATUS(__stdcall*)(HANDLE, PCONTEXT);
         using nt_set_context_thread_fn = NTSTATUS(__stdcall*)(HANDLE, PCONTEXT);
 
-        nt_get_context_thread_fn nt_get_context_thread = reinterpret_cast<nt_get_context_thread_fn>(functions[0]);
-        nt_set_context_thread_fn nt_set_context_thread = reinterpret_cast<nt_set_context_thread_fn>(functions[1]);
+        const auto nt_get_context_thread = reinterpret_cast<nt_get_context_thread_fn>(functions[0]);
+        const auto nt_set_context_thread = reinterpret_cast<nt_set_context_thread_fn>(functions[1]);
 
         if (!nt_get_context_thread || !nt_set_context_thread) {
             return false;
@@ -14652,235 +14662,120 @@ public:
 
         const HANDLE current_thread = reinterpret_cast<HANDLE>(-2LL);
 
-        /* Probes proper fault/trap delivery and RIP advancement */
-        auto try_icebp = [&]() noexcept -> bool {
-            alignas(16) CONTEXT ctx = {};
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
+        alignas(16) CONTEXT ctx = {};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
 
-            if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
-                return false;
-            }
-
-            if ((ctx.EFlags & 0x100U) != 0) {
-                return false;
-            }
-
-            /* Save old debug register stuff */
-            const auto old_dr0 = ctx.Dr0;
-            const auto old_dr1 = ctx.Dr1;
-            const auto old_dr2 = ctx.Dr2;
-            const auto old_dr3 = ctx.Dr3;
-            const auto old_dr6 = ctx.Dr6;
-            const auto old_dr7 = ctx.Dr7;
-
-            /* Clean all debug registers to ensure pure trap-class behavior */
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            ctx.Dr0 = 0;
-            ctx.Dr1 = 0;
-            ctx.Dr2 = 0;
-            ctx.Dr3 = 0;
-            ctx.Dr6 = 0;
-            ctx.Dr7 = 0;
-
-            if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
-                return false;
-            }
-
-            bool rip_failed = false;
-            bool step_triggered = false;
-            bool invalid_fault = false;
-            const uintptr_t stub_base = reinterpret_cast<uintptr_t>(icebp_stub);
-
-            struct exception_handler {
-                static VMAWARE_NOINLINE LONG execute(
-                    const EXCEPTION_POINTERS* ep,
-                    DWORD exception_code,
-                    bool* rip_failed_out,
-                    bool* step_triggered_out,
-                    bool* invalid_fault_out,
-                    uintptr_t stub_base_addr
-                ) noexcept {
-                    if (exception_code == EXCEPTION_SINGLE_STEP) {
-                        if (ep && ep->ContextRecord) {
-                            *step_triggered_out = true;
-                            const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
-
-                            if (exception_rip != (stub_base_addr + 1)) {
-                                *rip_failed_out = true;
-                            }
-                        }
-
-                        return EXCEPTION_EXECUTE_HANDLER;
-                    }
-
-                    if (exception_code == EXCEPTION_ILLEGAL_INSTRUCTION || exception_code == EXCEPTION_PRIV_INSTRUCTION) {
-                        if (ep && ep->ContextRecord) {
-                            const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
-
-                            if (exception_rip == stub_base_addr) {
-                                *invalid_fault_out = true;
-                                return EXCEPTION_EXECUTE_HANDLER;
-                            }
-                        }
-                    }
-
-                    return EXCEPTION_CONTINUE_SEARCH;
-                }
-            };
-
-            __try {
-                memory::execute(icebp_stub);
-            }
-            __except (exception_handler::execute(
-                GetExceptionInformation(),
-                GetExceptionCode(),
-                &rip_failed,
-                &step_triggered,
-                &invalid_fault,
-                stub_base
-            )) { /* Execution resumes here upon single-step trap */ }
-
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            ctx.Dr0 = old_dr0;
-            ctx.Dr1 = old_dr1;
-            ctx.Dr2 = old_dr2;
-            ctx.Dr3 = old_dr3;
-            ctx.Dr6 = old_dr6;
-            ctx.Dr7 = old_dr7;
-            nt_set_context_thread(current_thread, &ctx);
-
-            if (invalid_fault) {
-                vma_debug("ICEBP: raised #UD/#GP instead of #DB");
-                return true;
-            }
-
-            if (!step_triggered) {
-                vma_debug("ICEBP: exception didn't trigger #DB");
-                return true; /* Hypervisor swallowed the trap entirely */
-            }
-
-            if (rip_failed) {
-                vma_debug("ICEBP: failed to advance guest RIP");
-                return true;
-            }
-
+        if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
             return false;
+        }
+
+        if ((ctx.EFlags & 0x100U) != 0) {
+            return false;
+        }
+
+        const auto old_dr0 = ctx.Dr0;
+        const auto old_dr1 = ctx.Dr1;
+        const auto old_dr2 = ctx.Dr2;
+        const auto old_dr3 = ctx.Dr3;
+        const auto old_dr6 = ctx.Dr6;
+        const auto old_dr7 = ctx.Dr7;
+
+        /* Clean all debug registers to ensure pure trap-class behavior */
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        ctx.Dr0 = 0;
+        ctx.Dr1 = 0;
+        ctx.Dr2 = 0;
+        ctx.Dr3 = 0;
+        ctx.Dr6 = 0;
+        ctx.Dr7 = 0;
+
+        if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
+            return false;
+        }
+
+        bool rip_failed = false;
+        bool step_triggered = false;
+        bool invalid_fault = false;
+        const uintptr_t stub_base = reinterpret_cast<uintptr_t>(icebp_stub);
+
+        struct exception_handler {
+            static VMAWARE_NOINLINE LONG execute(
+                EXCEPTION_POINTERS* ep,
+                DWORD exception_code,
+                bool* rip_failed_out,
+                bool* step_triggered_out,
+                bool* invalid_fault_out,
+                uintptr_t stub_base_addr
+            ) noexcept {
+                if (exception_code == EXCEPTION_SINGLE_STEP) {
+                    if (ep && ep->ContextRecord) {
+                        *step_triggered_out = true;
+                        ep->ContextRecord->EFlags &= ~0x100UL;
+                        const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+
+                        if (exception_rip != (stub_base_addr + 1)) {
+                            *rip_failed_out = true;
+                        }
+                    }
+
+                    return EXCEPTION_EXECUTE_HANDLER;
+                }
+
+                if (exception_code == EXCEPTION_ILLEGAL_INSTRUCTION || exception_code == EXCEPTION_PRIV_INSTRUCTION) {
+                    if (ep && ep->ContextRecord) {
+                        const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+
+                        if (exception_rip == stub_base_addr) {
+                            *invalid_fault_out = true;
+                            return EXCEPTION_EXECUTE_HANDLER;
+                        }
+                    }
+                }
+
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
         };
 
-        /*
-         * - Under bare-metal silicon (and genuine Hyper-V hvax64), ICEBP natively suppresses/discards
-         *   the pending single-step trap. DR6.BS is guaranteed to be 0
-         * - Under AMD SVM, ICEBP is controlled by a dedicated intercept exit 0x88 which KVM enables.
-         *   When #DB interception (bit 1) is stripped in KVM, exit 0x88 still fires per the AMD APM
-         *   KVM's instruction emulator skips ICEBP, inspects RFLAGS.TF, and
-         *   synthesizes a single-step exception, erroneously setting DR6.BS (bit 14)
-         */
-        auto try_icebp_tf = [&]() noexcept -> bool {
-            alignas(16) CONTEXT ctx = {};
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
+        __try {
+            memory::execute(icebp_stub);
+        }
+        __except (exception_handler::execute(
+            GetExceptionInformation(),
+            GetExceptionCode(),
+            &rip_failed,
+            &step_triggered,
+            &invalid_fault,
+            stub_base
+        )) {}
 
-            if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
-                return false;
-            }
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        ctx.Dr0 = old_dr0;
+        ctx.Dr1 = old_dr1;
+        ctx.Dr2 = old_dr2;
+        ctx.Dr3 = old_dr3;
+        ctx.Dr6 = old_dr6;
+        ctx.Dr7 = old_dr7;
+        nt_set_context_thread(current_thread, &ctx);
 
-            if ((ctx.EFlags & 0x100U) != 0) {
-                return false;
-            }
-
-            /* Save old debug register configuration */
-            const auto old_dr0 = ctx.Dr0;
-            const auto old_dr1 = ctx.Dr1;
-            const auto old_dr2 = ctx.Dr2;
-            const auto old_dr3 = ctx.Dr3;
-            const auto old_dr6 = ctx.Dr6;
-            const auto old_dr7 = ctx.Dr7;
-
-            /* Clean all debug registers to ensure pure trap behavior */
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            ctx.Dr0 = 0;
-            ctx.Dr1 = 0;
-            ctx.Dr2 = 0;
-            ctx.Dr3 = 0;
-            ctx.Dr6 = 0;
-            ctx.Dr7 = 0;
-
-            if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
-                return false;
-            }
-
-            bool bs_flagged = false;
-            bool step_triggered = false;
-
-            struct exception_handler_tf {
-                static VMAWARE_NOINLINE LONG execute(
-                    const EXCEPTION_POINTERS* ep,
-                    const DWORD exception_code,
-                    bool* bs_flagged_out,
-                    bool* step_triggered_out
-                ) noexcept {
-                    if (exception_code == EXCEPTION_SINGLE_STEP) {
-                        if (ep && ep->ContextRecord) {
-                            *step_triggered_out = true;
-
-                            /* DR6.BS is bit 14 (so 0x4000) */
-                            constexpr auto dr6_bs_mask = 0x4000ULL;
-                            if ((ep->ContextRecord->Dr6 & dr6_bs_mask) != 0) {
-                                *bs_flagged_out = true;
-                            }
-                        }
-
-                        return EXCEPTION_EXECUTE_HANDLER;
-                    }
-
-                    return EXCEPTION_CONTINUE_SEARCH;
-                }
-            };
-
-            __try {
-                memory::execute(icebp_tf_stub);
-            }
-            __except (exception_handler_tf::execute(
-                GetExceptionInformation(),
-                GetExceptionCode(),
-                &bs_flagged,
-                &step_triggered
-            )) { /* Execution resumes here upon single-step trap */
-            }
-
-            /* Restore original debug register state */
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            ctx.Dr0 = old_dr0;
-            ctx.Dr1 = old_dr1;
-            ctx.Dr2 = old_dr2;
-            ctx.Dr3 = old_dr3;
-            ctx.Dr6 = old_dr6;
-            ctx.Dr7 = old_dr7;
-            nt_set_context_thread(current_thread, &ctx);
-
-            if (!step_triggered) {
-                vma_debug("ICEBP: TF exception didn't trigger #DB");
-                return true; /* Hypervisor swallowed the trap entirely */
-            }
-
-            if (bs_flagged) {
-                vma_debug("ICEBP: single-step trap flag collision detected (DR6.BS set)");
-                return true;
-            }
-
-            return false;
-        };
-
-        if (try_icebp()) {
+        if (invalid_fault) {
+            vma_debug("ICEBP: raised #UD/#GP instead of #DB");
             return true;
         }
 
-        if (try_icebp_tf()) {
+        if (!step_triggered) {
+            vma_debug("ICEBP: exception didn't trigger #DB");
+            return true;
+        }
+
+        if (rip_failed) {
+            vma_debug("ICEBP: failed to advance guest RIP");
             return true;
         }
     #endif
 
         return false;
     }
+
 
 
     /**
@@ -15035,7 +14930,7 @@ public:
          *   +16..20 : B8 01 00 00 00      mov eax, 1                  (restore eax=1 after patch executes)
          *   +21     : C3                  ret
          */
-        static const uint8_t smc_stub[22] = {
+        static const u8 smc_stub[22] = {
             0x90,
             0x31, 0xC0, 0x90, 0x90, 0x90,
             0xC7, 0x01, 0x01, 0x00, 0x00, 0x00,
@@ -15049,7 +14944,7 @@ public:
         if (nt_allocate_virtual_memory(current_process, &rwx_base, 0, &rwx_size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) < 0 || !rwx_base) {
             return false;
         }
-        auto* rwx_page = static_cast<uint8_t*>(rwx_base);
+        auto* rwx_page = static_cast<u8*>(rwx_base);
         std::memcpy(rwx_page, smc_stub, sizeof(smc_stub));
 
     #if (VMAWARE_MSVC)
@@ -15110,8 +15005,8 @@ public:
                             return 0;
                         }
                     }
-                    volatile uint64_t spin = 0;
-                    const uint64_t target = static_cast<uint64_t>(s->delay);
+                    volatile u64 spin = 0;
+                    const u64 target = static_cast<u64>(s->delay);
                     while (spin < target) {
                         spin = spin + 1;
                     }
@@ -15170,7 +15065,7 @@ public:
             constexpr LONG ud1_dword = static_cast<LONG>(0x90C0B90FUL); /* ud1 eax, eax; nop */
             constexpr LONG nop_dword = static_cast<LONG>(0x90909090UL);
 
-            for (uint64_t delay = 0; delay <= 65536 && !detected; delay = (delay == 0) ? 16 : (delay << 1)) {
+            for (u64 delay = 0; delay <= 65536 && !detected; delay = (delay == 0) ? 16 : (delay << 1)) {
                 InterlockedExchange64(&sh.delay, static_cast<LONG64>(delay));
                 for (int pass = 0; pass < 2; pass++) {
                     int test_hit = 0, ctrl_hit = 0, unexpected_cnt = 0;
