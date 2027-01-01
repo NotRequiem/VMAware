@@ -15515,9 +15515,10 @@ public:
         return brands::brand_enum_to_string(b);
     }
 
-    template <typename T, typename... Args>
-    static std::string brand(T first, Args... rest) {
-        return brand(core::arg_handler(first, rest...));
+    template <typename... Args,
+        typename = typename std::enable_if<(sizeof...(Args) > 0)>::type>
+        static std::string brand(Args... args) {
+        return brand(core::arg_handler(args...));
     }
 
 
